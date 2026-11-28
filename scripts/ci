@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""Run the hosted container smoke suite for the current Git branch."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from uuid import uuid4
+import xml.etree.ElementTree as ET
+
+sys.dont_write_bytecode = True
+from report_smoke_test import CASES, LOGS, bounded
+
+
+WORKFLOW = "container-image.yml"
+COLOR = sys.stdout.isatty() and "NO_COLOR" not in os.environ
+
+
+class CIError(Exception):
+    pass
+
+
+def status(label, message, color="36"):
+    marker = f"\033[1;{color}m{label}\033[0m" if COLOR else label
+    print(f"{marker:12}  {message}" if not COLOR else f"{marker}  {message}", flush=True)
+
+
+def command(*args, allowed=(0,), timeout=60, live=False):
+    result = subprocess.run(args, text=True, capture_output=not live, timeout=timeout)
+    if result.returncode not in allowed:
+        detail = (result.stderr or result.stdout or "").strip()
+        raise CIError(detail or f"{args[0]} {args[1]} exited with status {result.returncode}.")
+    return result
+
+
+def github_repo(url):
+    match = re.fullmatch(
+        r"(?:https://github\.com/|ssh://git@github\.com/|git@github\.com:)"
+        r"([\w-]+/[\w.-]+?)(?:\.git)?/?", url, re.ASCII | re.IGNORECASE
+    )
+    if not match:
+        raise CIError("origin must point to a GitHub.com repository over HTTPS or SSH.")
+    return match[1].lower()
+
+
+def pinned_remote(destination):
+    # Git rewrites URLs once. Map a unique placeholder to the resolved URL
+    # so Git does not apply existing rewrite rules to that URL a second time.
+    name = f"rex-ci-{uuid4().hex}"
+    placeholder = f"https://{name}.invalid/"
+    config = ("-c", f"remote.{name}.url={placeholder}",
+              "-c", f"remote.{name}.pushurl={placeholder}",
+              "-c", f"url.{destination}.insteadOf={placeholder}")
+    return config, name
+
+
+def remote_head(config, name, ref):
+    result = command("git", *config, "ls-remote", "--exit-code", "--refs",
+                     name, ref, allowed=(0, 2))
+    if result.returncode == 2:
+        return None
+    sha, separator, remote_ref = result.stdout.strip().partition("\t")
+    if not separator or remote_ref != ref or not re.fullmatch(r"[a-f0-9]{40}", sha):
+        raise CIError(f"Unexpected remote response for {ref}.")
+    return sha
+
+
+def push_destination(repo):
+    urls = command("git", "remote", "get-url", "--push", "--all", "origin").stdout.splitlines()
+    if len(urls) != 1 or github_repo(urls[0]) != repo:
+        raise CIError("origin must have one push destination matching its GitHub fetch repository.")
+    mirror = command("git", "config", "--bool", "--get", "remote.origin.mirror", allowed=(0, 1))
+    if mirror.stdout.strip() == "true":
+        raise CIError("origin is configured to mirror refs.")
+    return urls[0]
+
+
+def synchronize(repo, fetch_url, ref, sha):
+    fetch_config, fetch_name = pinned_remote(fetch_url)
+    remote = remote_head(fetch_config, fetch_name, ref)
+    if remote == sha:
+        return
+    if remote:
+        exists = command("git", "cat-file", "-e", f"{remote}^{{commit}}", allowed=(0, 128))
+        if exists.returncode:
+            command("git", *fetch_config, "fetch", "--no-tags", "--no-write-fetch-head",
+                    fetch_name, remote)
+        ancestor = command("git", "merge-base", "--is-ancestor", remote, sha, allowed=(0, 1))
+        if ancestor.returncode:
+            raise CIError("The remote branch is ahead or has diverged. Reconcile it before running CI.")
+
+    destination = push_destination(repo)
+    if not sys.stdin.isatty():
+        raise CIError("A push needs interactive approval. Push manually or rerun in a terminal.")
+    answer = input(f"Push {sha} to {destination} ({ref})? [y/N] ")
+    if answer.strip().lower() not in {"y", "yes"}:
+        raise CIError("Push declined. Workflow was not dispatched.")
+    if push_destination(repo) != destination:
+        raise CIError("The push destination changed during approval.")
+    push_config, push_name = pinned_remote(destination)
+    command("git", *push_config, "push", "--no-mirror", "--no-tags",
+            "--no-follow-tags", "--recurse-submodules=no", push_name, f"{sha}:{ref}", live=True)
+    if remote_head(fetch_config, fetch_name, ref) != sha:
+        raise CIError("The remote branch does not match the approved commit after pushing.")
+
+
+def watch_attempt(repo, run_id, branch, sha, attempt):
+    endpoint = f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}"
+    started = time.monotonic()
+    deadline = started + 60
+    last_status = None
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            if last_status is None:
+                raise CIError("Run metadata did not become available within 60 seconds.")
+            raise CIError("The workflow attempt did not finish within 45 minutes.")
+        try:
+            run = json.loads(command("gh", "api", "--hostname", "github.com", endpoint,
+                                     timeout=min(10, remaining)).stdout)
+        except (CIError, subprocess.TimeoutExpired) as error:
+            if time.monotonic() >= deadline:
+                raise CIError(f"Run metadata lookup timed out: {error}") from error
+            time.sleep(min(2, max(0, deadline - time.monotonic())))
+            continue
+        if (run.get("id") != run_id or run.get("run_attempt") != attempt
+                or run.get("event") != "workflow_dispatch"
+                or run.get("head_branch") != branch or run.get("head_sha") != sha
+                or run.get("path") != f".github/workflows/{WORKFLOW}"
+                or (run.get("repository") or {}).get("full_name", "").lower() != repo
+                or (run.get("head_repository") or {}).get("full_name", "").lower() != repo):
+            raise CIError("The run does not match the intended workflow, repository, branch, and commit.")
+        current_status = run.get("status")
+        if not current_status:
+            raise CIError("GitHub returned no workflow status.")
+        if current_status == "completed":
+            conclusion = run.get("conclusion")
+            if not conclusion:
+                raise CIError("The workflow attempt has no terminal conclusion.")
+            return conclusion
+        if last_status is None:
+            deadline = started + 45 * 60
+        if current_status != last_status:
+            status("ATTEMPT", f"{attempt} · {current_status}")
+            last_status = current_status
+        time.sleep(min(5, max(0, deadline - time.monotonic())))
+
+
+def report(directory, sha):
+    if bounded(directory / "smoke-sha", 80).decode().strip() != sha:
+        raise CIError("The smoke artifact names a different commit.")
+    xml = bounded(directory / "junit.xml", 64 * 1024).decode()
+    if "<!DOCTYPE" in xml or "<!ENTITY" in xml:
+        raise CIError("The smoke report contains a forbidden XML declaration.")
+    suite = ET.fromstring(xml)
+    cases = suite.findall("testcase")
+    if suite.tag != "testsuite" or sorted(case.get("name", "") for case in cases) != sorted(CASES):
+        raise CIError("The smoke report has unexpected test cases.")
+    totals = {
+        "tests": len(cases),
+        "failures": len(suite.findall("testcase/failure")),
+        "errors": len(suite.findall("testcase/error")),
+        "skipped": len(suite.findall("testcase/skipped")),
+    }
+    for name, count in totals.items():
+        if suite.get(name, str(count)) != str(count):
+            raise CIError(f"The smoke report's {name} total disagrees with its cases.")
+    passed = True
+    for case in cases:
+        name = case.attrib["name"]
+        if case.find("failure") is not None or case.find("error") is not None:
+            status("FAILED", name, "31")
+            log = directory / "diagnostics" / LOGS[name]
+            if log.is_file():
+                print(f"  {log}")
+            passed = False
+        elif case.find("skipped") is not None:
+            status("BLOCKED", name, "33")
+            passed = False
+        else:
+            status("PASSED", name, "32")
+    return passed
+
+
+def main():
+    argparse.ArgumentParser(description=__doc__).parse_args()
+    run_url = None
+    try:
+        status("1/5", "Check branch and tooling")
+        ref = command("git", "symbolic-ref", "--quiet", "HEAD",
+                         allowed=(0, 1)).stdout.strip()
+        prefix = "refs/heads/"
+        if not ref.startswith(prefix) or ref == f"{prefix}main":
+            raise CIError("Check out an attached branch other than main.")
+        branch = ref[len(prefix):]
+        sha = command("git", "rev-parse", "--verify", f"{ref}^{{commit}}").stdout.strip()
+        root = Path(command("git", "rev-parse", "--show-toplevel").stdout.strip())
+        fetch_url = command("git", "remote", "get-url", "origin").stdout.strip()
+        repo = github_repo(fetch_url)
+        version = re.match(r"gh version (\d+)\.(\d+)\.(\d+)", command("gh", "--version").stdout)
+        if not version or tuple(map(int, version.groups())) < (2, 87, 0):
+            raise CIError("GitHub CLI 2.87.0 or later is required.")
+        command("gh", "auth", "status", "--hostname", "github.com")
+        status("READY", f"{branch} at {sha} (committed changes only)", "32")
+
+        status("2/5", f"Verify origin/{branch}")
+        synchronize(repo, fetch_url, ref, sha)
+        status("READY", "The remote branch matches the selected commit.", "32")
+
+        status("3/5", "Dispatch the hosted smoke test")
+        output = command("gh", "workflow", "run", WORKFLOW, "--repo", f"github.com/{repo}",
+                         "--ref", branch).stdout
+        match = re.search(rf"https://github\.com/{re.escape(repo)}/actions/runs/(\d+)\b",
+                          output, re.IGNORECASE)
+        if not match:
+            raise CIError(f"GitHub returned no run ID. Check https://github.com/{repo}/actions "
+                          "for the dispatch before retrying.")
+        run_url = match[0]
+        run_id = int(match[1])
+        status("RUN", run_url)
+        # A new dispatch creates a new run. Reruns increment its attempt number.
+        attempt = 1
+        status("4/5", f"Watch workflow attempt {attempt}")
+        conclusion = watch_attempt(repo, run_id, branch, sha, attempt)
+        status("WORKFLOW", conclusion, "32" if conclusion == "success" else "31")
+
+        status("5/5", "Download and verify smoke evidence")
+        dist = root / "dist"
+        dist.mkdir(exist_ok=True)
+        directory = Path(tempfile.mkdtemp(prefix=f"smoke-{run_id}-{attempt}-", dir=dist))
+        status("ARTIFACTS", directory)
+        command("gh", "run", "download", str(run_id), "--repo", f"github.com/{repo}",
+                "--name", f"smoke-results-{attempt}", "--dir", str(directory), timeout=120)
+        passed = report(directory, sha)
+        if conclusion != "success" or not passed:
+            raise CIError("Smoke verification failed.")
+        status("PASSED", f"Smoke verification complete. {run_url}", "32")
+        return 0
+    except KeyboardInterrupt:
+        status("STOPPED", "Interrupted.", "33")
+        code = 130
+    except (CIError, EOFError, OSError, ValueError, ET.ParseError, subprocess.TimeoutExpired) as error:
+        status("ERROR", str(error) or "Push approval was unavailable.", "31")
+        code = 1
+    if run_url:
+        status("RUN", run_url)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

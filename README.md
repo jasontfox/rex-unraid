@@ -37,12 +37,18 @@ The [Container image workflow](.github/workflows/container-image.yml)
 builds the amd64 image, starts a disposable container, and verifies Rex
 over SSH as `rexuser`. Same-repository PRs receive a comment with the
 test results and a link to the JUnit and diagnostics artifacts.
-For a pushed branch, run the same suite from a checkout without Docker:
+From a branch other than `main`, run the same hosted suite without local
+Docker:
 
 ```sh
-gh workflow run container-image.yml --ref "$(git branch --show-current)"
-gh run watch <run-id> --exit-status
+./scripts/ci
 ```
+
+The command needs Python 3.8 or newer, Git, and GitHub CLI 2.87.0 or
+newer signed in to GitHub.com with access to the repository. It checks the branch on
+`origin` and asks before pushing a new branch or local commits. The run
+tests the committed SHA. Follow progress in the terminal and find JUnit
+and diagnostics under `dist/smoke-<run-id>-<attempt>-*/`.
 
 After a merge, the workflow runs the suite against the exact image it
 will publish. A failed suite blocks the SemVer push and the `:latest`
