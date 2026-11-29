@@ -1,4 +1,6 @@
 # syntax=docker/dockerfile:1
+ARG REX_UNRAID_BASE=ghcr.io/jasontfox/rex-unraid-base@sha256:78e6bcfe4ca0cc296919e6c47b2f399d2585065976cc70d69fa377e13f1a968d
+
 FROM scratch AS releases
 ADD --checksum=sha256:eb9dceba9fc6eddbe93c421a41cd3ddb5959521ba52bfb7055e4614f10940fe4 \
     https://blob.superlogical.com/download/rex/preview/ad122d66146b2d239c0f5f3c297f8318d49b29c9/rex-linux-amd64.tar.gz /rex.tar.gz
@@ -21,7 +23,7 @@ RUN test "$(dpkg --print-architecture)" = amd64 \
     && rm -rf /var/lib/apt/lists/* \
     && rm -f /etc/ssh/ssh_host_*
 
-FROM base AS runtime
+FROM ${REX_UNRAID_BASE} AS runtime
 
 RUN useradd --uid 1000 --gid users --home-dir /home/rexuser --shell /bin/zsh rexuser \
     && install -d -m 0700 -o rexuser -g users /home/rexuser \
