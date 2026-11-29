@@ -7,7 +7,7 @@ ADD --checksum=sha256:63e3b00065ed7f62166d0522e17f663cb866a31d80d03e63365482ed34
 ADD --checksum=sha256:7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840 \
     https://go.dev/dl/go1.27.4.linux-amd64.tar.gz /go.tar.gz
 
-FROM debian:trixie-slim
+FROM debian:trixie-slim AS base
 
 RUN test "$(dpkg --print-architecture)" = amd64 \
     && apt-get update \
@@ -19,8 +19,11 @@ RUN test "$(dpkg --print-architecture)" = amd64 \
     && printf '%s\n' "$bwrap_help" | grep -Fq -- '--as-pid-1' \
     && printf '%s\n' "$bwrap_help" | grep -Fq -- '--perms' \
     && rm -rf /var/lib/apt/lists/* \
-    && rm -f /etc/ssh/ssh_host_* \
-    && useradd --uid 1000 --gid users --home-dir /home/rexuser --shell /bin/zsh rexuser \
+    && rm -f /etc/ssh/ssh_host_*
+
+FROM base AS runtime
+
+RUN useradd --uid 1000 --gid users --home-dir /home/rexuser --shell /bin/zsh rexuser \
     && install -d -m 0700 -o rexuser -g users /home/rexuser \
     && install -d -m 0700 /var/lib/rex-ssh \
     && install -d -m 0755 /home/linuxbrew /run/rex-auth /workspace /opt/codex
