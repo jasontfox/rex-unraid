@@ -91,6 +91,21 @@ def stop_children(children):
             child.wait()
 
 
+def sshd_command():
+    enabled = os.environ.get("REX_SSH_SHELL_ENABLED", "0")
+    if enabled == "1":
+        return (
+            *SSHD,
+            "-o", "MaxSessions=10",
+            "-o", f"PermitOpen=[{SOCKET}]:* localhost:* 127.0.0.1:* [::1]:*",
+            "-o", "Subsystem=sftp internal-sftp",
+        )
+    if enabled != "0":
+        print("rex-unraid: REX_SSH_SHELL_ENABLED must be 0 or 1. Using Rex-only SSH.",
+              file=sys.stderr, flush=True)
+    return SSHD
+
+
 def enable_tailscale(account, rex_env, stopping, events):
     def report(message, event=None):
         print(f"rex-unraid: Tailscale: {message}", file=sys.stderr, flush=True)
@@ -268,7 +283,7 @@ def run_dashboard(account, rex_env, stopping, events):
                 child.wait()
 
 
-def supervise(account, home):
+def supervise(account, home, sshd_args):
     rex_env = {
         **os.environ,
         "HOME": str(home),
@@ -301,7 +316,7 @@ def supervise(account, home):
         children.append(("Rex", rex))
         if stop_requested:
             return 0
-        sshd = subprocess.Popen((*SSHD, "-D", "-e"), umask=0o022)
+        sshd = subprocess.Popen((*sshd_args, "-D", "-e"), umask=0o022)
         children.append(("OpenSSH", sshd))
         if os.environ.get("REX_TAILSCALE_ENABLED", "0") != "0":
             threading.Thread(target=enable_tailscale, args=(account, rex_env, stopping, events),
@@ -364,8 +379,9 @@ def main():
         SOCKET.parent.mkdir(mode=0o700, exist_ok=True)
         os.chown(SOCKET.parent, account.pw_uid, account.pw_gid)
         SOCKET.unlink(missing_ok=True)
-        subprocess.run((*SSHD, "-t"), check=True)
-        return supervise(account, home)
+        sshd_args = sshd_command()
+        subprocess.run((*sshd_args, "-t"), check=True)
+        return supervise(account, home, sshd_args)
 
 
 if __name__ == "__main__":

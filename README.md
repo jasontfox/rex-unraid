@@ -193,6 +193,37 @@ Host rex-unraid
 
 Add the contents of `id_rex_unraid_windows.pub` as a line in `/mnt/user/appdata/rex/auth/authorized_keys`. Keep the private key on Windows. Check the fingerprint and test your key with the Rex client. If the key has a passphrase, load it into your running Windows SSH agent with `ssh-add "$HOME\.ssh\id_rex_unraid_windows"`. Use `ssh://rexuser@rex-unraid:2222/run/rex/server.sock` in Rex and adjust the URL’s port if you changed the host port. [Rex SSH address syntax](https://www.superlogical.com/rex/docs/linux/remote-access#ssh)
 
+### Enable direct SSH for remote IDEs
+
+In Unraid, open **Docker → rex → Edit → Advanced View** and set
+**Direct SSH for remote IDEs** to `1`. On a saved template without that field,
+add a variable named `REX_SSH_SHELL_ENABLED` with value `1`. With plain
+Docker, pass `--env REX_SSH_SHELL_ENABLED=1` when creating the container.
+
+Use the same LAN SSH address, `rexuser` account, and authorized key that Rex
+uses. For example, add this to your client OpenSSH configuration:
+
+```sshconfig
+Host rex-ide
+    HostName 192.168.1.10
+    Port 2222
+    User rexuser
+    IdentityFile ~/.ssh/id_rex_unraid
+    IdentitiesOnly yes
+```
+
+Check with `ssh rex-ide`, then select `rex-ide` in VS Code **Remote-SSH: Connect
+to Host** or enter `ssh rex-ide` in Zed **Remote Projects → Connect New Server**.
+Open a project directory inside the container, such as a subdirectory of
+`/workspace`. Give the workspace mount write access if the editor will save
+files there.
+
+This mode enables SSH shells, exec, SFTP, and forwarding to TCP ports on the
+container's loopback addresses. Use VS Code's default TCP transport for its
+remote server. Authorized SSH users run as `rexuser`, which has passwordless
+sudo inside the container. Set the variable to `0` for the default Rex-only
+SSH mode. [VS Code Remote-SSH](https://code.visualstudio.com/docs/remote/ssh) · [Zed Remote Development](https://zed.dev/docs/remote-development)
+
 ## Use Codex
 
 From a Rex terminal, change to your repository and run `codex`. For browserless sign-in, enable device code login in your ChatGPT security settings and run `codex login --device-auth`. Open the displayed URL on another device and enter the code. Codex uses outbound HTTPS. Login and configuration persist in the container home. [Codex authentication](https://developers.openai.com/codex/auth)
@@ -249,8 +280,8 @@ Set `REX_TAILSCALE_ENABLED=0` to stop the embedded listener while retaining
 its device state.
 
 LAN Rex over SSH remains available during tailnet setup and failures.
-Use the Docker or Unraid console for administrative access. Direct SSH
-shells, commands, and SFTP are disabled.
+Use the Docker or Unraid console for administrative access. To enable direct
+SSH for an IDE, see [Enable direct SSH for remote IDEs](#enable-direct-ssh-for-remote-ides).
 
 ## Optional HTTPS dashboard
 
