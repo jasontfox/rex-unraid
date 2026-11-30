@@ -21,16 +21,20 @@ def gh(*args):
 
 
 def verified_run():
-    event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["workflow_run"]
     repository = os.environ["GITHUB_REPOSITORY"]
-    run = gh(f"repos/{repository}/actions/runs/{int(event['id'])}")
+    event = os.environ["GITHUB_EVENT_NAME"]
+    conclusion = os.environ["SMOKE_RESULT"]
+    run_id = int(os.environ["GITHUB_RUN_ID"])
+    attempt = int(os.environ["GITHUB_RUN_ATTEMPT"])
+    run = gh(f"repos/{repository}/actions/runs/{run_id}")
     workflow = gh(f"repos/{repository}/actions/workflows/container-image.yml")
-    if (run["workflow_id"] != workflow["id"] or run["status"] != "completed"
-            or run["run_attempt"] != event["run_attempt"]
-            or run["event"] not in {"pull_request", "workflow_dispatch"}
+    if (run["workflow_id"] != workflow["id"]
+            or run["run_attempt"] != attempt or run["event"] != event
+            or event not in {"pull_request", "workflow_dispatch"}
+            or conclusion not in {"success", "failure", "cancelled"}
             or (run.get("head_repository") or {}).get("full_name") != repository):
         return None
-    return run
+    return {**run, "conclusion": conclusion}
 
 
 def matches(pr, run):
@@ -44,9 +48,9 @@ def matches(pr, run):
 
 def resolve(run):
     repository = os.environ["GITHUB_REPOSITORY"]
-    if run["event"] == "pull_request" and run["pull_requests"]:
-        candidates = [gh(f"repos/{repository}/pulls/{int(pr['number'])}")
-                      for pr in run["pull_requests"]]
+    if run["event"] == "pull_request":
+        event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+        candidates = [gh(f"repos/{repository}/pulls/{int(event['number'])}")]
     else:
         owner = repository.split("/")[0]
         candidates = gh("--method", "GET", f"repos/{repository}/pulls", "-f", "state=open",
@@ -109,8 +113,6 @@ def render(root, run):
 
 def publish(number, run, root):
     repository = os.environ["GITHUB_REPOSITORY"]
-    if resolve(run) != number:
-        return
     endpoint = f"repos/{repository}/issues/{number}/comments"
     pages = gh("--paginate", "--slurp", endpoint)
     userid = "github-actions[bot]"
@@ -123,6 +125,8 @@ def publish(number, run, root):
         if match and (match[1], int(match[2]), int(match[3])) >= key:
             return
     body = f"{prefix}{key[0]} {key[1]} {key[2]} -->\n\n" + render(root, run)
+    if resolve(run) != number:
+        return
     if previous:
         gh("--method", "PATCH", f"repos/{repository}/issues/comments/{previous['id']}", "-f",
            f"body={body}")
@@ -132,9 +136,5 @@ def publish(number, run, root):
 
 if __name__ == "__main__":
     source_run = verified_run()
-    if source_run:
-        if sys.argv[1] == "resolve":
-            if number := resolve(source_run):
-                print(f"number={number}")
-        else:
-            publish(int(sys.argv[2]), source_run, Path(sys.argv[3]))
+    if source_run and (number := resolve(source_run)):
+        publish(number, source_run, Path(sys.argv[1]))

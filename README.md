@@ -32,12 +32,14 @@ sha256sum -c "$archive.sha256" && docker image load -i "$archive"
 
 ### Build and publish with GitHub Actions
 
-Open pull requests against `main` and wait for the **Build image** check.
+Open pull requests against `main` and wait for the full **Container image**
+workflow before merging so the same-repository PR report can post.
 The [Container image workflow](.github/workflows/container-image.yml)
 builds the amd64 image, starts a disposable container, and verifies Rex
 over SSH as `rexuser`. It also runs dashboard unit tests and checks HTTPS
-startup against that same built image. Same-repository PRs receive a comment with the
-test results and a link to the JUnit and diagnostics artifacts.
+startup against that same built image. The final **Report PR smoke tests**
+job updates the comment on an open same-repository PR, including on test
+failure. Matching manual runs update the same comment.
 From a branch other than `main`, run the same hosted suite without local
 Docker:
 
