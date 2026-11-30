@@ -50,13 +50,14 @@ class Smoke:
         self.started = False
         self.ssh_config = None
 
-    def build(self):
+    def build(self, timeout=600):
         labels = [arg for label in self.labels for arg in ("--label", label)]
+        print(f"  Build output: {DIAGNOSTICS / 'build.log'} (timeout: {timeout}s)", flush=True)
         run("docker", "build", "--platform", "linux/amd64", "-t", self.image, *labels, ".",
-            timeout=600, log="build.log")
+            timeout=timeout, log="build.log")
         self.image_id = run("docker", "image", "inspect", "--format", "{{.Id}}", self.image)
 
-    def start(self):
+    def start(self, extra_args=()):
         for name, uid, gid, mode in [
             ("home", "1000", "100", "0700"), ("brew", "1000", "100", "0750"),
             ("ssh", "0", "0", "0700"), ("auth", "0", "0", "0755"),
@@ -79,7 +80,7 @@ class Smoke:
         self.started = True
         run("docker", "run", "-d", "--name", self.name, "--publish", "127.0.0.1::22",
             "--security-opt", f"seccomp={ROOT / 'container/codex-seccomp.json'}",
-            *caps, *binds, self.image_id, log="container-start.log")
+            *caps, *binds, *extra_args, self.image_id, log="container-start.log")
 
         def healthy():
             state = json.loads(run("docker", "inspect", "--format", "{{json .State}}", self.name))
@@ -124,6 +125,12 @@ class Smoke:
         identity = run("sudo", "cat", str(self.home / "smoke-uid"))
         if identity.splitlines() != ["1000", "rexuser"]:
             raise RuntimeError(f"Unexpected Rex identity: {identity}")
+        direct = subprocess.run(
+            ("ssh", "-T", "-p", port, "rexuser@127.0.0.1", "true"),
+            capture_output=True, timeout=15,
+        )
+        if direct.returncode == 0 or b"open failed" not in direct.stderr:
+            raise RuntimeError("Direct SSH exec was not refused at channel open")
         run(*self.remote, "run", "-s", self.session, "--wait", "--shell=none", "--",
             "/bin/zsh", "-c",
             'test "$(command -v go)" = /usr/local/bin/go && '
@@ -149,7 +156,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image")
     parser.add_argument("--label", action="append", default=[])
+    parser.add_argument("--build-timeout", type=int, default=600,
+                        help="Maximum Docker build time in seconds (default: 600)")
     args = parser.parse_args()
+    if args.build_timeout < 1:
+        parser.error("--build-timeout must be positive")
     DIAGNOSTICS.mkdir(parents=True, exist_ok=True)
     suite = ET.Element("testsuite", name="container-smoke")
     failed = None
@@ -158,21 +169,26 @@ def main():
         Path(folder).chmod(0o755)
         smoke = Smoke(Path(folder), args.image, args.label)
         try:
-            for name, check in (
-                ("docker_build", smoke.build), ("container_start", smoke.start),
-                ("rex_ssh", smoke.connect),
+            for name, description, check in (
+                ("docker_build", "Build the Docker image", lambda: smoke.build(args.build_timeout)),
+                ("container_start", "Start the container and wait for health", smoke.start),
+                ("rex_ssh", "Verify Rex over SSH", smoke.connect),
             ):
                 case = ET.SubElement(suite, "testcase", name=name, classname="rex_unraid.smoke")
                 start = time.monotonic()
                 if failed:
                     ET.SubElement(case, "skipped", message=f"Blocked by {failed}")
+                    print(f"SKIP  {description} (blocked by {failed})", flush=True)
                 else:
+                    print(f"RUN   {description}", flush=True)
                     try:
                         check()
                     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
                         failed = name
                         ET.SubElement(case, "failure", message=str(error)).text = str(error)
-                        print(f"{name}: {error}", flush=True)
+                        print(f"FAIL  {description}: {error}", flush=True)
+                    else:
+                        print(f"PASS  {description} ({time.monotonic() - start:.1f}s)", flush=True)
                 case.set("time", f"{time.monotonic() - start:.3f}")
                 suite.set("tests", str(len(suite)))
                 suite.set("failures", str(len(suite.findall("testcase/failure"))))
@@ -182,6 +198,7 @@ def main():
             smoke.cleanup()
     if failed is None:
         (REPORT / "image-id").write_text(smoke.image_id + "\n")
+    print(f"Report: {REPORT / 'junit.xml'}", flush=True)
     return int(failed is not None)
 
 

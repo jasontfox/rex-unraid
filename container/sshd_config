@@ -12,6 +12,7 @@ UsePAM yes
 StrictModes yes
 
 # OpenSSH shares local forwarding permissions for TCP and Unix sockets.
+MaxSessions 0
 AllowStreamLocalForwarding local
 AllowTcpForwarding local
 PermitOpen [/run/rex/server.sock]:*

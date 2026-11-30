@@ -9,15 +9,15 @@ If you already have the local build archive from `dist/`, use it for the transfe
 Build from the repository on a Docker machine with BuildKit.
 
 ```sh
-docker build --platform linux/amd64 -t rex-unraid:0.1.0-preview.24-codex.0.172.0-r2 .
+docker build --platform linux/amd64 -t rex-unraid:0.2.0 .
 ```
 
 For an off-host build, save a private archive and its checksum.
 
 ```sh
 mkdir -p dist
-archive=rex-unraid-0.1.0-preview.24-codex.0.172.0-r2.tar.gz
-docker image save rex-unraid:0.1.0-preview.24-codex.0.172.0-r2 |
+archive=rex-unraid-0.2.0.tar.gz
+docker image save rex-unraid:0.2.0 |
   gzip -1 > "dist/$archive"
 (cd dist && sha256sum "$archive" > "$archive.sha256")
 ```
@@ -26,7 +26,7 @@ Copy the archive, its `.sha256` file, `container/codex-seccomp.json`, and `unrai
 
 ```sh
 cd /mnt/user/downloads/rex-install
-archive=rex-unraid-0.1.0-preview.24-codex.0.172.0-r2.tar.gz
+archive=rex-unraid-0.2.0.tar.gz
 sha256sum -c "$archive.sha256" && docker image load -i "$archive"
 ```
 
@@ -35,7 +35,8 @@ sha256sum -c "$archive.sha256" && docker image load -i "$archive"
 Open pull requests against `main` and wait for the **Build image** check.
 The [Container image workflow](.github/workflows/container-image.yml)
 builds the amd64 image, starts a disposable container, and verifies Rex
-over SSH as `rexuser`. Same-repository PRs receive a comment with the
+over SSH as `rexuser`. It also runs dashboard unit tests and checks HTTPS
+startup against that same built image. Same-repository PRs receive a comment with the
 test results and a link to the JUnit and diagnostics artifacts.
 From a branch other than `main`, run the same hosted suite without local
 Docker:
@@ -66,7 +67,7 @@ To use a published build, copy its image reference from the run summary, pull it
 Use `ghcr.io/jasontfox/rex-unraid:latest` in **Repository** to follow releases when Unraid checks for updates. CI updates this tag after publishing the SemVer image for the current tip of `main`. Use a full SemVer tag to pin a release or roll back.
 
 ```sh
-image='ghcr.io/jasontfox/rex-unraid:0.1.0'
+image='ghcr.io/jasontfox/rex-unraid:0.2.0'
 docker login ghcr.io --username jasontfox
 docker pull "$image"
 ```
@@ -117,7 +118,7 @@ In **Docker → Add Container**, use the following settings. Use **Advanced View
 | Field | Value |
 | --- | --- |
 | Name | `rex` |
-| Repository | `rex-unraid:0.1.0-preview.24-codex.0.172.0-r2` |
+| Repository | `rex-unraid:0.2.0` |
 | Network Type | Bridge |
 | Privileged | Off |
 | Tailscale | Off |
@@ -144,7 +145,7 @@ docker run -d --name rex --network bridge --stop-timeout 25 \
   --mount type=bind,src=/mnt/user/appdata/rex/brew,dst=/home/linuxbrew \
   --mount type=bind,src=/mnt/user/appdata/rex/ssh,dst=/var/lib/rex-ssh \
   --mount type=bind,src=/mnt/user/appdata/rex/auth,dst=/run/rex-auth,readonly \
-  rex-unraid:0.1.0-preview.24-codex.0.172.0-r2
+  rex-unraid:0.2.0
 ```
 
 ## Enable the Codex command sandbox
@@ -190,7 +191,7 @@ Host rex-unraid
     IdentitiesOnly yes
 ```
 
-Add the contents of `id_rex_unraid_windows.pub` as a line in `/mnt/user/appdata/rex/auth/authorized_keys`. Keep the private key on Windows. Run `ssh rex-unraid` in PowerShell to check the fingerprint and test your key. If the key has a passphrase, load it into your running Windows SSH agent with `ssh-add "$HOME\.ssh\id_rex_unraid_windows"`. Use `ssh://rexuser@rex-unraid:2222/run/rex/server.sock` in Rex and adjust the URL’s port if you changed the host port. [Rex SSH address syntax](https://www.superlogical.com/rex/docs/linux/remote-access#ssh)
+Add the contents of `id_rex_unraid_windows.pub` as a line in `/mnt/user/appdata/rex/auth/authorized_keys`. Keep the private key on Windows. Check the fingerprint and test your key with the Rex client. If the key has a passphrase, load it into your running Windows SSH agent with `ssh-add "$HOME\.ssh\id_rex_unraid_windows"`. Use `ssh://rexuser@rex-unraid:2222/run/rex/server.sock` in Rex and adjust the URL’s port if you changed the host port. [Rex SSH address syntax](https://www.superlogical.com/rex/docs/linux/remote-access#ssh)
 
 ## Use Codex
 
@@ -213,3 +214,102 @@ For a tool shared across users inside the running container, use `sudo env GOBIN
 ## Update and roll back
 
 Stop the container and back up its appdata before changing versions. Save the old image archive outside Docker’s image storage. For the first upgrade to the Homebrew image, create the `brew` appdata directory, add its mapping to `/home/linuxbrew`, and remove the old `no-new-privileges=true` option if present. Load the new tag and apply it through **Docker → Edit**. A rollback uses the old tag, deployment settings, and corresponding appdata backup. A restart ends running shell processes. For changes to stop timing, verify a WebGUI stop with an active Rex session since Unraid applies its own Docker stop timeout. [Unraid shutdown timeouts](https://docs.unraid.net/unraid-os/troubleshooting/common-issues/unclean-shutdowns/#configuring-shutdown-timeouts)
+
+## Optional embedded Tailscale
+
+Enable **Embedded Rex Tailscale** by setting `REX_TAILSCALE_ENABLED=1` in
+Unraid or Docker. Set `REX_TAILSCALE_HOSTNAME` to a single DNS label if you
+want a device name other than `rex`. Leave Unraid's separate Tailscale
+integration off for this container. The embedded listener uses the existing
+Rex appdata and requires MagicDNS and HTTPS Certificates on the tailnet.
+[Rex remote access](https://www.superlogical.com/rex/docs/linux/remote-access#built-in-tailscale)
+
+For unattended first enrollment, create a one-time, untagged Tailscale auth
+key under the intended owner's account. Store it in a root-owned file with
+mode `0400`. Add these options to Unraid **Extra Parameters** or to
+`docker run` before the image name, replacing the example source path:
+
+```sh
+--mount type=bind,src=/mnt/user/appdata/rex/secrets/tailscale.key,dst=/run/rex-secrets/tailscale.key,readonly \
+--env REX_TAILSCALE_AUTH_KEY_FILE=/run/rex-secrets/tailscale.key
+```
+
+For browser enrollment, omit both key options. Open the Unraid container
+console or use `docker exec rex` with the following command to see status and
+retrieve the sign-in link when prompted:
+
+```sh
+rex -S /run/rex/server.sock --autostart=false server status
+```
+
+After successful enrollment, remove the spent key and both key options.
+Rex reuses its identity from its persistent home while Tailscale is enabled.
+Connect as the enrolling account using the device's HTTPS tailnet address.
+Set `REX_TAILSCALE_ENABLED=0` to stop the embedded listener while retaining
+its device state.
+
+LAN Rex over SSH remains available during tailnet setup and failures.
+Use the Docker or Unraid console for administrative access. Direct SSH
+shells, commands, and SFTP are disabled.
+
+## Optional HTTPS dashboard
+
+The dashboard has its own local account and works whether embedded Tailscale
+is enabled or disabled. Leave the dashboard disabled for installations that
+do not need a WebUI.
+
+1. Prepare a persistent directory on the Docker host.
+
+   ```sh
+   sudo install -d -m 0700 -o 1001 -g 1001 /mnt/user/appdata/rex/dashboard
+   ```
+
+2. In Unraid, set **HTTPS dashboard** to `1`, set **Dashboard hostname or IP**
+   to the name or address used by the browser, and map **Dashboard appdata**
+   to that directory. In Docker, use the following options before the image
+   name. Replace the example IP with the host's LAN IP.
+
+   ```sh
+   --env REX_DASHBOARD_ENABLED=1 \
+   --env REX_DASHBOARD_HOST=192.168.1.10 \
+   --mount type=bind,src=/mnt/user/appdata/rex/dashboard,dst=/var/lib/rex-dashboard \
+   --publish 192.168.1.10:8443:8443/tcp
+   ```
+
+   In Unraid, add the explicit `--publish` rule to **Extra Parameters** and
+   set the **WebUI** URL to `https://192.168.1.10:8443/` using the actual LAN
+   address and published host port. Limit ingress to the intended LAN at
+   the deployment boundary.
+3. Verify the self-signed certificate fingerprint before trusting it in
+   your client. Read the initial setup code from the container's operator
+   logs, then open the URL and create your local username and password.
+   The code expires after 15 minutes.
+
+   ```sh
+   docker exec --user rexdashboard rex python3 /usr/local/lib/rex-unraid/dashboard.py certificate-fingerprint
+   ```
+
+   From an Unraid container console, run the command as the dashboard user:
+
+   ```sh
+   setpriv --reuid=rexdashboard --regid=rexdashboard --clear-groups \
+     python3 /usr/local/lib/rex-unraid/dashboard.py certificate-fingerprint
+   ```
+
+For a supplied certificate, mount the certificate chain and matching
+unencrypted private key read-only at `/run/rex-dashboard-tls/cert.pem` and
+`/run/rex-dashboard-tls/key.pem`. Make the files readable to UID 1001.
+Use `root:1001` with mode `0440` or `1001:1001` with mode `0400` for the
+private key. Its certificate must
+include the configured browser hostname or IP as a subject alternative name.
+Restart the container after replacing the pair.
+
+To recover a lost password or issue a fresh setup code, use
+`reset-account` in place of `certificate-fingerprint` in the console
+command above. Reset revokes all sessions. To replace a generated
+certificate, use `rotate-certificate`, restart the container, and verify
+the new fingerprint before trusting it. Retain the dashboard appdata
+directory across restarts to keep the account and its unexpired sessions.
+
+To turn the dashboard off, set `REX_DASHBOARD_ENABLED=0`, remove the
+HTTPS publish rule, and clear the Unraid WebUI URL.

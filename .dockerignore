@@ -2,6 +2,7 @@
 !Dockerfile
 !container/
 !container/supervise.py
+!container/dashboard.py
 !container/sshd_config
 !container/init-homebrew
 !container/rex-sudoers
