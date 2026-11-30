@@ -48,6 +48,10 @@ jobs:
           path: smoke-results/
           if-no-files-found: error
           retention-days: 7
+      - name: Run dashboard unit tests
+        run: python3 -m unittest discover -s scripts -p test_dashboard.py
+      - name: Check HTTPS dashboard on the tested image
+        run: python3 scripts/smoke_dashboard.py --image "$(cat smoke-results/image-id)"
       - name: Save tested release image
         if: github.event_name == 'push'
         id: archive

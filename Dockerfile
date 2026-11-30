@@ -26,6 +26,9 @@ RUN test "$(dpkg --print-architecture)" = amd64 \
 FROM ${REX_UNRAID_BASE} AS runtime
 
 RUN useradd --uid 1000 --gid users --home-dir /home/rexuser --shell /bin/zsh rexuser \
+    && groupadd --gid 1001 rexdashboard \
+    && useradd --uid 1001 --gid rexdashboard --home-dir /var/lib/rex-dashboard --shell /usr/sbin/nologin rexdashboard \
+    && command -v openssl \
     && install -d -m 0700 -o rexuser -g users /home/rexuser \
     && install -d -m 0700 /var/lib/rex-ssh \
     && install -d -m 0755 /home/linuxbrew /run/rex-auth /workspace /opt/codex
@@ -65,6 +68,7 @@ RUN set -eu; \
 
 COPY --chmod=0644 container/sshd_config /etc/ssh/sshd_config.rex
 COPY --chmod=0644 container/supervise.py /usr/local/lib/rex-unraid/supervise.py
+COPY --chmod=0644 container/dashboard.py /usr/local/lib/rex-unraid/dashboard.py
 COPY --chmod=0755 container/init-homebrew /usr/local/lib/rex-unraid/init-homebrew
 COPY --chmod=0440 container/rex-sudoers /etc/sudoers.d/rexuser
 RUN --mount=type=bind,source=container/zshenv,target=/tmp/rex-zshenv \
@@ -76,5 +80,5 @@ SHELL ["/bin/zsh", "-c"]
 EXPOSE 22/tcp
 STOPSIGNAL SIGTERM
 HEALTHCHECK --interval=15s --timeout=5s --start-period=15s \
-    CMD ["/usr/bin/setpriv", "--reuid=rexuser", "--regid=users", "--clear-groups", "--reset-env", "/usr/bin/env", "REX_AUTOSTART=0", "/usr/local/bin/rex", "-S", "/run/rex/server.sock", "server", "status"]
+    CMD /usr/bin/setpriv --reuid=rexuser --regid=users --clear-groups --reset-env /usr/bin/env REX_AUTOSTART=0 /usr/local/bin/rex -S /run/rex/server.sock server status >/dev/null 2>&1
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/bin/python3", "-u", "/usr/local/lib/rex-unraid/supervise.py"]
