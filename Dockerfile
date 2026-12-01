@@ -2,8 +2,8 @@
 ARG REX_UNRAID_BASE=ghcr.io/jasontfox/rex-unraid-base@sha256:78e6bcfe4ca0cc296919e6c47b2f399d2585065976cc70d69fa377e13f1a968d
 
 FROM scratch AS releases
-ADD --checksum=sha256:eb9dceba9fc6eddbe93c421a41cd3ddb5959521ba52bfb7055e4614f10940fe4 \
-    https://blob.superlogical.com/download/rex/preview/ad122d66146b2d239c0f5f3c297f8318d49b29c9/rex-linux-amd64.tar.gz /rex.tar.gz
+ADD --checksum=sha256:2f0df0504777c9e14cfe162db5d109efdc44a73937c9f8fe2e496325032c7738 \
+    https://blob.superlogical.com/download/rex/preview/793ef503a51d9c7567b5f41e69a3100e69779572/rex-linux-amd64.tar.gz /rex.tar.gz
 ADD --checksum=sha256:63e3b00065ed7f62166d0522e17f663cb866a31d80d03e63365482ed34a1d991 \
     https://github.com/openai/codex/releases/download/rust-v0.172.0/codex-package-x86_64-unknown-linux-musl.tar.gz /codex.tar.gz
 ADD --checksum=sha256:7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840 \
@@ -47,7 +47,7 @@ RUN --mount=type=bind,from=releases,source=/rex.tar.gz,target=/tmp/rex.tar.gz \
     rex version > "$staging/version"; \
     read -r product version rest < "$staging/version"; \
     test "$product" = rex; \
-    test "$version" = 0.1.0-preview.24; \
+    test "$version" = 0.1.0-preview.26; \
     rex terminfo show > "$staging/xterm-rex"; \
     tic -x -o /etc/terminfo "$staging/xterm-rex"; \
     tar --no-same-owner -xzf /tmp/codex.tar.gz -C /opt/codex; \
