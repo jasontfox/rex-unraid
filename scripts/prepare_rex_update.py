@@ -5,6 +5,7 @@ import argparse
 import fcntl
 import hashlib
 from http.client import HTTPException
+import json
 import os
 from pathlib import Path
 import re
@@ -20,9 +21,12 @@ from urllib.request import HTTPRedirectHandler, build_opener
 
 
 DOCKERFILE = Path(__file__).resolve().parents[1] / "Dockerfile"
+SUPERLOGICAL = "https://blob.superlogical.com"
+PREVIEW_METADATA_URL = f"{SUPERLOGICAL}/api/releases/rex/preview"
+PREVIEW_DOWNLOAD_URL = f"{SUPERLOGICAL}/download/rex/preview"
+ARCHIVE_NAME = "rex-linux-amd64.tar.gz"
 RELEASE_URL = re.compile(
-    r"https://blob\.superlogical\.com/download/rex/preview/"
-    r"(?P<commit>[0-9a-f]{40})/rex-linux-amd64\.tar\.gz"
+    rf"{re.escape(PREVIEW_DOWNLOAD_URL)}/(?P<commit>[0-9a-f]{{40}})/{re.escape(ARCHIVE_NAME)}"
 )
 VERSION = re.compile(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}-preview\.(?:0|[1-9][0-9]*)")
 ARCHIVE_PIN = re.compile(
@@ -35,16 +39,19 @@ VERSION_CHECK = re.compile(
     re.MULTILINE,
 )
 MAX_ARCHIVE_BYTES = 128 * 1024 * 1024
+MAX_METADATA_BYTES = 64 * 1024
 IO_TIMEOUT = 10
 DOWNLOAD_TIMEOUT = 120
 
 
 class ReleaseRedirect(HTTPRedirectHandler):
-    """Allow the documented archive URL to delegate once to matching blob storage."""
+    """Allow delegation to matching blob storage only for a specified archive URL."""
 
-    def __init__(self, release_url):
+    def __init__(self, release_url=None):
         self.release_url = release_url
-        self.storage_path = urlsplit(release_url).path.replace("/download/", "/releases/", 1)
+        self.storage_path = (
+            urlsplit(release_url).path.replace("/download/", "/releases/", 1) if release_url else None
+        )
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         target = urlsplit(newurl)
@@ -58,8 +65,28 @@ class ReleaseRedirect(HTTPRedirectHandler):
             or not query.get("vercel-blob-delegation")
             or not query.get("vercel-blob-signature")
         ):
-            raise ValueError("Unexpected redirect from the upstream release archive")
+            raise ValueError("Unexpected redirect from Superlogical")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def latest_release():
+    try:
+        opener = build_opener(ReleaseRedirect())
+        with opener.open(PREVIEW_METADATA_URL, timeout=IO_TIMEOUT) as response:
+            data = response.read(MAX_METADATA_BYTES + 1)
+    except (OSError, HTTPException):
+        raise ValueError("Could not retrieve Superlogical's preview release metadata") from None
+    if len(data) > MAX_METADATA_BYTES:
+        raise ValueError("Superlogical's preview release metadata exceeds the size limit")
+    try:
+        release = json.loads(data)
+        archive, = (entry for entry in release["artifacts"] if entry["filename"] == ARCHIVE_NAME)
+        version, commit, digest = release["version"], release["commit"], archive["sha256"]
+    except (KeyError, TypeError, ValueError):
+        raise ValueError("Expected preview release metadata with one Linux amd64 archive") from None
+    if not all(isinstance(value, str) for value in (version, commit, digest)):
+        raise ValueError("Expected a version, commit, and SHA-256 in the preview release metadata")
+    return version, f"{PREVIEW_DOWNLOAD_URL}/{commit}/{ARCHIVE_NAME}", digest
 
 
 def download(url, output, expected_digest):
@@ -168,16 +195,23 @@ def prepare(dockerfile, version, url, digest):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", required=True, help="Expected Rex preview version")
-    parser.add_argument("--url", required=True, help="Commit-addressed Superlogical Linux amd64 release archive")
-    parser.add_argument("--sha256", required=True, help="Expected archive SHA-256 from a trusted source")
+    parser.add_argument("--latest", action="store_true", help="Use Superlogical's latest Linux amd64 preview")
+    parser.add_argument("--version", help="Expected Rex preview version")
+    parser.add_argument("--url", help="Commit-addressed Superlogical Linux amd64 release archive")
+    parser.add_argument("--sha256", help="Expected archive SHA-256 from a trusted source")
     args = parser.parse_args()
+    explicit = (args.version, args.url, args.sha256)
+    if args.latest and any(value is not None for value in explicit):
+        parser.error("--latest cannot be combined with --version, --url, or --sha256")
+    if not args.latest and None in explicit:
+        parser.error("provide --latest or all of --version, --url, and --sha256")
     try:
-        commit, updated = prepare(DOCKERFILE, args.version, args.url, args.sha256)
+        version, url, digest = latest_release() if args.latest else explicit
+        commit, updated = prepare(DOCKERFILE, version, url, digest)
     except (EOFError, OSError, ValueError, tarfile.TarError) as error:
         print(f"Cannot prepare the Rex update: {error}", file=sys.stderr)
         return 1
-    print(f"{'Updated Dockerfile to' if updated else 'Verified existing pin for'} Rex {args.version} ({commit})")
+    print(f"{'Updated Dockerfile to' if updated else 'Verified existing pin for'} Rex {version} ({commit})")
     return 0
 
 

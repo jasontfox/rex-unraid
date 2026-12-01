@@ -250,10 +250,18 @@ Stop the container and back up its appdata before changing versions. Save the ol
 
 ### Prepare a new Rex server release
 
+From the dev checkout on a POSIX host, such as the Rex container, use
+Superlogical's latest Linux amd64 preview:
+
+```sh
+python3 scripts/prepare_rex_update.py --latest
+git diff -- Dockerfile
+```
+
+For a specific preview, set the version, archive URL, and SHA-256 explicitly.
 Set `rex_version`, `rex_archive_url`, and `rex_archive_sha256` to the
 preview version, official commit-addressed Linux amd64 archive URL,
-and bare SHA-256 digest verified from a trusted release source. Run from
-the dev checkout on a POSIX host, such as the Rex container:
+and bare SHA-256 digest verified from a trusted release source:
 
 ```sh
 python3 scripts/prepare_rex_update.py \
