@@ -248,6 +248,34 @@ For a tool shared across users inside the running container, use `sudo env GOBIN
 
 Stop the container and back up its appdata before changing versions. Save the old image archive outside Docker’s image storage. For the first upgrade to the Homebrew image, create the `brew` appdata directory, add its mapping to `/home/linuxbrew`, and remove the old `no-new-privileges=true` option if present. Load the new tag and apply it through **Docker → Edit**. A rollback uses the old tag, deployment settings, and corresponding appdata backup. A restart ends running shell processes. For changes to stop timing, verify a WebGUI stop with an active Rex session since Unraid applies its own Docker stop timeout. [Unraid shutdown timeouts](https://docs.unraid.net/unraid-os/troubleshooting/common-issues/unclean-shutdowns/#configuring-shutdown-timeouts)
 
+### Prepare a new Rex server release
+
+Set `rex_version`, `rex_archive_url`, and `rex_archive_sha256` to the
+preview version, official commit-addressed Linux amd64 archive URL,
+and bare SHA-256 digest verified from a trusted release source. Run from
+the dev checkout on a POSIX host, such as the Rex container:
+
+```sh
+python3 scripts/prepare_rex_update.py \
+  --version "$rex_version" --url "$rex_archive_url" --sha256 "$rex_archive_sha256"
+git diff -- Dockerfile
+```
+
+The helper validates the archive and updates the Dockerfile pin and expected
+version together. It serializes writes from other helper invocations with an
+advisory lock. Finish manual Dockerfile edits before running it.
+Build and smoke-test the candidate, then compare the
+output of `rex version` inside that image with the requested version and
+commit. Before publishing a new Rex version, verify upgrade and rollback
+with disposable appdata on the Docker VM. Use the existing pull request
+workflow to publish the tested image. [Dev verification runbook](docs/designs/rex-dev-verification.md)
+
+Schedule the restart when running terminal programs can end. A graceful stop
+stores the session layouts for restore. Record the previous image digest and
+back up its appdata before applying the new image. To roll back, use that
+image and its corresponding pre-upgrade appdata backup.
+[Rex upgrade behavior](https://www.superlogical.com/rex/docs/linux/upgrading)
+
 ## Optional embedded Tailscale
 
 Enable **Embedded Rex Tailscale** by setting `REX_TAILSCALE_ENABLED=1` in
