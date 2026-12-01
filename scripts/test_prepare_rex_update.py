@@ -1,12 +1,15 @@
 """Offline tests for the Rex release pin helper."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 import io
+import json
 from pathlib import Path
 import re
 import stat
 import struct
+import sys
 import tarfile
 import tempfile
 import threading
@@ -66,6 +69,13 @@ class PrepareTests(unittest.TestCase):
 
     def prepare(self, version=NEW_VERSION, url=NEW_URL, digest=None):
         return update.prepare(self.file, version, url, self.digest if digest is None else digest)
+
+    def run_cli(self, *args):
+        output, errors = io.StringIO(), io.StringIO()
+        with patch.object(update, "DOCKERFILE", self.file), patch.object(sys, "argv", ["prepare", *args]):
+            with redirect_stdout(output), redirect_stderr(errors):
+                status = update.main()
+        return status, output.getvalue(), errors.getvalue()
 
     def assert_rejected(self, message, **parameters):
         before = self.file.read_bytes()
@@ -210,6 +220,73 @@ class PrepareTests(unittest.TestCase):
         )
         self.assertEqual(self.file.read_bytes(), expected)
 
+    def metadata(self, digest=None):
+        return {
+            "version": NEW_VERSION,
+            "commit": NEW_COMMIT,
+            "artifacts": [
+                {"filename": "rex-linux-arm64.tar.gz", "sha256": "0" * 64},
+                {"filename": "rex-linux-amd64.tar.gz", "sha256": self.digest if digest is None else digest},
+            ],
+        }
+
+    def test_latest_resolves_official_metadata_then_validates_archive(self):
+        self.open.side_effect = [
+            io.BytesIO(json.dumps(self.metadata()).encode()),
+            io.BytesIO(self.data),
+        ]
+        status, output, errors = self.run_cli("--latest")
+        self.assertEqual((status, errors), (0, ""))
+        self.assertIn(f"Rex {NEW_VERSION} ({NEW_COMMIT})", output)
+        self.assertEqual([call.args[0] for call in self.open.call_args_list],
+                         [update.PREVIEW_METADATA_URL, NEW_URL])
+        self.assertEqual(
+            self.file.read_bytes(),
+            DOCKERFILE.replace(OLD_DIGEST.encode(), self.digest.encode())
+            .replace(OLD_URL.encode(), NEW_URL.encode())
+            .replace(b"0.1.0-preview.24", NEW_VERSION.encode()),
+        )
+
+    def test_bad_latest_metadata_leaves_pin_unchanged(self):
+        missing = self.metadata()
+        missing["artifacts"].pop()
+        duplicate = self.metadata()
+        duplicate["artifacts"].append(duplicate["artifacts"][-1])
+        for payload in (b"{", json.dumps(missing).encode(), json.dumps(duplicate).encode(),
+                        b" " * (update.MAX_METADATA_BYTES + 1)):
+            with self.subTest(length=len(payload)):
+                self.open.reset_mock(side_effect=True)
+                self.open.side_effect = [io.BytesIO(payload)]
+                status, _, errors = self.run_cli("--latest")
+                self.assertEqual(status, 1)
+                self.assertIn("preview release metadata", errors)
+                self.open.assert_called_once()
+                self.assertEqual(self.file.read_bytes(), DOCKERFILE)
+
+    def test_latest_still_rejects_checksum_mismatch(self):
+        self.open.side_effect = [
+            io.BytesIO(json.dumps(self.metadata(digest="0" * 64)).encode()),
+            io.BytesIO(self.data),
+        ]
+        status, _, errors = self.run_cli("--latest")
+        self.assertEqual(status, 1)
+        self.assertIn("does not match", errors)
+        self.assertEqual(self.file.read_bytes(), DOCKERFILE)
+
+    def test_explicit_cli_skips_metadata(self):
+        status, _, errors = self.run_cli("--version", NEW_VERSION, "--url", NEW_URL,
+                                         "--sha256", self.digest)
+        self.assertEqual((status, errors), (0, ""))
+        self.open.assert_called_once_with(NEW_URL, timeout=update.IO_TIMEOUT)
+
+    def test_cli_rejects_mixed_and_incomplete_inputs_before_downloading(self):
+        for args in (("--latest", "--version", NEW_VERSION), ("--version", NEW_VERSION), ()):
+            with self.subTest(args=args), self.assertRaises(SystemExit) as error:
+                self.run_cli(*args)
+            self.assertEqual(error.exception.code, 2)
+        self.open.assert_not_called()
+        self.assertEqual(self.file.read_bytes(), DOCKERFILE)
+
 
 class RedirectTests(unittest.TestCase):
     def test_only_one_matching_storage_redirect_is_allowed(self):
@@ -230,6 +307,10 @@ class RedirectTests(unittest.TestCase):
         ):
             with self.subTest(target=target), self.assertRaisesRegex(ValueError, "Unexpected redirect"):
                 redirect.redirect_request(request, None, 307, "", {}, target)
+        with self.assertRaisesRegex(ValueError, "Unexpected redirect"):
+            update.ReleaseRedirect().redirect_request(
+                Request(update.PREVIEW_METADATA_URL), None, 307, "", {}, blob
+            )
 
 
 if __name__ == "__main__":
