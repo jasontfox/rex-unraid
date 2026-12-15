@@ -23,6 +23,10 @@ RUN test "$(dpkg --print-architecture)" = amd64 \
 
 FROM ${REX_UNRAID_BASE} AS runtime
 
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libasound2t64 \
+    && rm -rf /var/lib/apt/lists/*
+
 RUN useradd --uid 1000 --gid users --home-dir /home/rexuser --shell /bin/zsh rexuser \
     && groupadd --gid 1001 rexdashboard \
     && useradd --uid 1001 --gid rexdashboard --home-dir /var/lib/rex-dashboard --shell /usr/sbin/nologin rexdashboard \
