@@ -36,7 +36,15 @@ jobs:
           image="ghcr.io/${GITHUB_REPOSITORY,,}:$version"
           mkdir -p smoke-results
           git rev-parse HEAD > smoke-results/smoke-sha
-          python3 scripts/smoke_test.py --image "$image" \
+          # The hosted runner's docker-default policy denies the mounts that Bubblewrap needs.
+          # Scope the AppArmor override to this smoke container and keep its Unraid seccomp profile and capabilities.
+          sudo apparmor_parser --replace <<'PROFILE'
+          abi <abi/4.0>,
+          profile rex-unraid-smoke flags=(unconfined) {
+            userns,
+          }
+          PROFILE
+          python3 scripts/smoke_test.py --image "$image" --apparmor-profile rex-unraid-smoke \
             --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
             --label "org.opencontainers.image.revision=$(cat smoke-results/smoke-sha)" \
             --label "org.opencontainers.image.version=$version"

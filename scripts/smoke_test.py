@@ -185,11 +185,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image")
     parser.add_argument("--label", action="append", default=[])
+    parser.add_argument("--apparmor-profile", help="Use this AppArmor profile for the disposable smoke container")
     parser.add_argument("--build-timeout", type=int, default=600,
                         help="Maximum Docker build time in seconds (default: 600)")
     args = parser.parse_args()
     if args.build_timeout < 1:
         parser.error("--build-timeout must be positive")
+    security_options = ("--security-opt", f"apparmor={args.apparmor_profile}") if args.apparmor_profile else ()
     DIAGNOSTICS.mkdir(parents=True, exist_ok=True)
     suite = ET.Element("testsuite", name="container-smoke")
     failed = None
@@ -200,7 +202,7 @@ def main():
         try:
             for name, description, check in (
                 ("docker_build", "Build the Docker image", lambda: smoke.build(args.build_timeout)),
-                ("container_start", "Start the container and wait for health", smoke.start),
+                ("container_start", "Start the container and wait for health", lambda: smoke.start(security_options)),
                 ("rex_ssh", "Verify Rex over SSH and Homebrew Codex", smoke.connect),
             ):
                 case = ET.SubElement(suite, "testcase", name=name, classname="rex_unraid.smoke")
