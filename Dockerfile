@@ -4,8 +4,6 @@ ARG REX_UNRAID_BASE=ghcr.io/jasontfox/rex-unraid-base@sha256:78e6bcfe4ca0cc29691
 FROM scratch AS releases
 ADD --checksum=sha256:2f0df0504777c9e14cfe162db5d109efdc44a73937c9f8fe2e496325032c7738 \
     https://blob.superlogical.com/download/rex/preview/793ef503a51d9c7567b5f41e69a3100e69779572/rex-linux-amd64.tar.gz /rex.tar.gz
-ADD --checksum=sha256:63e3b00065ed7f62166d0522e17f663cb866a31d80d03e63365482ed34a1d991 \
-    https://github.com/openai/codex/releases/download/rust-v0.172.0/codex-package-x86_64-unknown-linux-musl.tar.gz /codex.tar.gz
 ADD --checksum=sha256:7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840 \
     https://go.dev/dl/go1.27.4.linux-amd64.tar.gz /go.tar.gz
 
@@ -31,7 +29,7 @@ RUN useradd --uid 1000 --gid users --home-dir /home/rexuser --shell /bin/zsh rex
     && command -v openssl \
     && install -d -m 0700 -o rexuser -g users /home/rexuser \
     && install -d -m 0700 /var/lib/rex-ssh \
-    && install -d -m 0755 /home/linuxbrew /run/rex-auth /workspace /opt/codex
+    && install -d -m 0755 /home/linuxbrew /run/rex-auth /workspace
 
 RUN --mount=type=bind,from=releases,source=/go.tar.gz,target=/tmp/go.tar.gz \
     tar --no-same-owner -xzf /tmp/go.tar.gz -C /usr/local \
@@ -39,7 +37,6 @@ RUN --mount=type=bind,from=releases,source=/go.tar.gz,target=/tmp/go.tar.gz \
     && test "$(go version)" = 'go version go1.27.4 linux/amd64'
 
 RUN --mount=type=bind,from=releases,source=/rex.tar.gz,target=/tmp/rex.tar.gz \
-    --mount=type=bind,from=releases,source=/codex.tar.gz,target=/tmp/codex.tar.gz \
     set -eu; \
     staging="$(mktemp -d)"; \
     tar -xzf /tmp/rex.tar.gz -C "$staging"; \
@@ -50,9 +47,6 @@ RUN --mount=type=bind,from=releases,source=/rex.tar.gz,target=/tmp/rex.tar.gz \
     test "$version" = 0.1.0-preview.26; \
     rex terminfo show > "$staging/xterm-rex"; \
     tic -x -o /etc/terminfo "$staging/xterm-rex"; \
-    tar --no-same-owner -xzf /tmp/codex.tar.gz -C /opt/codex; \
-    ln -s /opt/codex/bin/codex /usr/local/bin/codex; \
-    test "$(codex --version)" = 'codex-cli 0.172.0'; \
     rm -rf "$staging"
 
 RUN set -eu; \
