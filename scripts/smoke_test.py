@@ -138,6 +138,35 @@ class Smoke:
             'test "$(go env GOPATH)" = "$HOME/go" && '
             '[[ ":$PATH:" == *":$HOME/go/bin:"* ]] && go version',
             log="rex-ssh.log")
+        codex_check = r'''
+exec > "$HOME/smoke-codex.log" 2>&1
+prefix=/home/linuxbrew/.linuxbrew
+receipt="$prefix/Caskroom/codex/.metadata/INSTALL_RECEIPT.json"
+print -r -- 'Waiting for the Homebrew Codex cask'
+until [[ "$(command -v codex)" == "$prefix/bin/codex" &&
+         -f "$prefix/bin/codex" && -x "$prefix/bin/codex" &&
+         "$(realpath "$prefix/bin/codex")" == "$prefix/Caskroom/codex/"* &&
+         -s "$receipt" ]]; do
+    sleep 1
+done
+print -r -- "Found Homebrew cask receipt at $receipt"
+codex --version
+codex sandbox -- /bin/true
+'''
+        try:
+            run(*self.remote, "run", "-s", self.session, "--wait", "--shell=none", "--",
+                "/usr/bin/timeout", "310s", "/bin/zsh", "-ec", codex_check,
+                timeout=325, log="rex-ssh.log")
+        finally:
+            with (DIAGNOSTICS / "rex-ssh.log").open("ab") as output:
+                try:
+                    subprocess.run(
+                        ("docker", "exec", "--user", "1000:100", self.name,
+                         "/bin/cat", "--", "/home/rexuser/smoke-codex.log"),
+                        stdout=output, stderr=subprocess.STDOUT, timeout=5, check=False,
+                    )
+                except (OSError, subprocess.TimeoutExpired) as error:
+                    output.write(f"Could not collect Codex smoke output: {error}\n".encode())
 
     def cleanup(self):
         if self.ssh_config is not None:
@@ -156,11 +185,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image")
     parser.add_argument("--label", action="append", default=[])
+    parser.add_argument("--apparmor-profile", help="Use this AppArmor profile for the disposable smoke container")
     parser.add_argument("--build-timeout", type=int, default=600,
                         help="Maximum Docker build time in seconds (default: 600)")
     args = parser.parse_args()
     if args.build_timeout < 1:
         parser.error("--build-timeout must be positive")
+    security_options = ("--security-opt", f"apparmor={args.apparmor_profile}") if args.apparmor_profile else ()
     DIAGNOSTICS.mkdir(parents=True, exist_ok=True)
     suite = ET.Element("testsuite", name="container-smoke")
     failed = None
@@ -171,8 +202,8 @@ def main():
         try:
             for name, description, check in (
                 ("docker_build", "Build the Docker image", lambda: smoke.build(args.build_timeout)),
-                ("container_start", "Start the container and wait for health", smoke.start),
-                ("rex_ssh", "Verify Rex over SSH", smoke.connect),
+                ("container_start", "Start the container and wait for health", lambda: smoke.start(security_options)),
+                ("rex_ssh", "Verify Rex over SSH and Homebrew Codex", smoke.connect),
             ):
                 case = ET.SubElement(suite, "testcase", name=name, classname="rex_unraid.smoke")
                 start = time.monotonic()

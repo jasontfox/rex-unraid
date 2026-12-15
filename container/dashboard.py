@@ -36,12 +36,26 @@ SESSION_AGE = 8 * 60 * 60
 FORM_AGE = 15 * 60
 MAX_BODY = 8192
 SCRYPT_PARAMS = (65536, 8, 2)
+TAILSCALE_FAILURES = {
+    "tailscale_config_error": "Check the Tailscale settings and key mount.",
+    "tailscale_invalid_enabled": "Set REX_TAILSCALE_ENABLED to 0 or 1.",
+    "tailscale_invalid_hostname": "Set REX_TAILSCALE_HOSTNAME to a single DNS label.",
+    "tailscale_invalid_key_path": "Set REX_TAILSCALE_AUTH_KEY_FILE to /run/rex-secrets/tailscale.key.",
+    "tailscale_invalid_key_mount": "Mount a nonempty, root-owned mode 0400 Tailscale auth key file read-only.",
+    "tailscale_key_unreadable": "The Tailscale auth key file could not be opened. Check the read-only mount.",
+    "tailscale_rex_not_ready": "Rex was still starting when the Tailscale startup deadline expired.",
+    "tailscale_status_failed": "The supervisor could not read Rex status while checking Tailscale.",
+    "tailscale_enable_timeout": "The Tailscale enable request timed out.",
+    "tailscale_enable_failed": "The Rex command to enable Tailscale failed. Check the container log.",
+    "tailscale_dns_settings": "Enable MagicDNS and HTTPS Certificates in the Tailscale DNS settings.",
+    "tailscale_credentials": "Tailscale rejected the key or saved credentials. Replace the auth key or sign in again.",
+    "tailscale_error": "Rex reported a Tailscale error. Check Rex status from the container console.",
+}
 EVENTS = {
     "rex_unavailable": "Rex status could not be read.",
     "tailscale_pending": "Tailscale enrollment is pending. Use the container console.",
-    "tailscale_error": "Rex reported a Tailscale error. Check the container console.",
-    "tailscale_config_error": "Check the Tailscale settings and key mount.",
-    "tailscale_enable_failed": "Tailscale could not be enabled. Check the container console.",
+    "tailscale_retrying": "Rex will retry connecting to Tailscale automatically.",
+    **TAILSCALE_FAILURES,
 }
 TAILSCALE_STATES = {
     "disabled": "Disabled",
@@ -282,12 +296,17 @@ def read_snapshot(path):
                 or not -2 <= time.time() - seen <= 15):
             return None
         core = {"ready": "Ready", "unavailable": "Unavailable"}[snapshot["rex_state"]]
-        tail = TAILSCALE_STATES[snapshot["tailscale_state"]]
+        tail_state = snapshot["tailscale_state"]
+        tail = TAILSCALE_STATES[tail_state]
         events = snapshot["events"]
         if not isinstance(events, list) or len(events) > 20:
             return None
         messages = [EVENTS[event] for event in dict.fromkeys(events) if event in EVENTS]
-        url = tailnet_url(snapshot.get("tailnet_url")) if snapshot["tailscale_state"] == "running" else None
+        if tail_state in ("disabled", "unavailable") and "tailscale_retrying" in events:
+            tail = "Retrying"
+        elif tail_state == "disabled" and any(event in TAILSCALE_FAILURES for event in events):
+            tail = "Failed"
+        url = tailnet_url(snapshot.get("tailnet_url")) if tail_state == "running" else None
         return core, tail, url, messages
     except (OSError, ValueError, KeyError, TypeError, OverflowError):
         return None

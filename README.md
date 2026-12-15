@@ -1,6 +1,6 @@
 # Rex on Unraid
 
-Run a personal Rex server and Codex CLI in a Debian 13 container on Unraid 7.4.1. The image targets `linux/amd64`. The Intel Core i3-10105 supports the SSE4.2 instructions required by Rex. The client connects over SSH on the trusted LAN. The image includes Rex `0.1.0-preview.26` and Codex CLI `0.172.0`, both checked against their published release digests. `rexuser` uses zsh and has passwordless sudo inside the container. Homebrew starts at `7.0.16` on a persistent mount. [Rex requirements](https://www.superlogical.com/rex/docs/linux/installation#system-requirements) · [Intel CPU specifications](https://www.intel.com/content/www/us/en/products/sku/201894/intel-core-i310105-processor-6m-cache-up-to-4-40-ghz/specifications.html) · [Codex release](https://github.com/openai/codex/releases/tag/rust-v0.172.0) · [Homebrew release](https://github.com/Homebrew/brew/releases/tag/7.0.16)
+Run a personal Rex server and Codex CLI in a Debian 13 container on Unraid 7.4.1. The image targets `linux/amd64`. The Intel Core i3-10105 supports the SSE4.2 instructions required by Rex. The client connects over SSH on the trusted LAN. The image includes Rex `0.1.0-preview.26`, verified against its published release digest. `rexuser` uses zsh and has passwordless sudo inside the container. Homebrew starts at `7.0.16` on a persistent mount and installs Codex as a cask. [Rex requirements](https://www.superlogical.com/rex/docs/linux/installation#system-requirements) · [Intel CPU specifications](https://www.intel.com/content/www/us/en/products/sku/201894/intel-core-i310105-processor-6m-cache-up-to-4-40-ghz/specifications.html) · [Homebrew release](https://github.com/Homebrew/brew/releases/tag/7.0.16)
 
 ## Build or load the image
 
@@ -36,7 +36,8 @@ Open pull requests against `main` and wait for the full **Container image**
 workflow before merging so the same-repository PR report can post.
 The [Container image workflow](.github/workflows/container-image.yml)
 builds the amd64 image, starts a disposable container, and verifies Rex
-over SSH as `rexuser`. It also runs dashboard unit tests and checks HTTPS
+over SSH as `rexuser`, including the Homebrew Codex install and sandbox.
+It also runs dashboard unit tests and checks HTTPS
 startup against that same built image. The final **Report PR smoke tests**
 job updates the comment on an open same-repository PR, including on test
 failure. Matching manual runs update the same comment.
@@ -166,7 +167,7 @@ When upgrading from the initial image, remove `--security-opt no-new-privileges=
 
 ## Connect and check the deployment
 
-Enter `ssh://rexuser@192.168.1.10:2222/run/rex/server.sock` in **Add Remote Host** on each Rex client. Check the SSH fingerprint shown by the client against the one in `docker logs rex`. Then open a terminal and run `id`, `rex version`, and `codex --version`. [Rex remote hosts over SSH](https://www.superlogical.com/rex/docs/linux/remote-access#ssh)
+Enter `ssh://rexuser@192.168.1.10:2222/run/rex/server.sock` in **Add Remote Host** on each Rex client. Check the SSH fingerprint shown by the client against the one in `docker logs rex`. Then open a terminal and run `id` and `rex version`. Check `codex --version` once the [Homebrew install](#use-codex) finishes. [Rex remote hosts over SSH](https://www.superlogical.com/rex/docs/linux/remote-access#ssh)
 
 ```sh
 # From Unraid
@@ -228,13 +229,17 @@ SSH mode. [VS Code Remote-SSH](https://code.visualstudio.com/docs/remote/ssh) ·
 
 ## Use Codex
 
+When the Codex path in the Brew prefix is vacant at container startup, the container attempts `brew install --cask codex` in the background as `rexuser`. Installation needs outbound HTTPS to Homebrew and GitHub Releases. Rex and SSH can be ready while installation is still in progress. On Unraid, use `docker logs rex` to see the install result. If the install failed, retry from a Rex terminal with `brew install --cask codex`. For an installed cask with a broken link, run `brew reinstall --cask codex`. Move any conflicting file out of the way before retrying.
+
+Homebrew resolves the cask version when you install or upgrade it. Use `brew upgrade --cask codex` to update the installed version. The Brew mount preserves Codex across restarts and replacements. In scripts that used `/usr/local/bin/codex`, use `codex` with the Brew prefix on `PATH` or `/home/linuxbrew/.linuxbrew/bin/codex`. [Homebrew Codex cask](https://formulae.brew.sh/cask/codex)
+
 From a Rex terminal, change to your repository and run `codex`. For browserless sign-in, enable device code login in your ChatGPT security settings and run `codex login --device-auth`. Open the displayed URL on another device and enter the code. Codex uses outbound HTTPS. Login and configuration persist in the container home. [Codex authentication](https://developers.openai.com/codex/auth)
 
 ## Shell and package installation
 
 New Rex terminals start in zsh. Put `.zshenv`, `.zprofile`, and `.zshrc` in the persistent Rex home at `/home/rexuser`. Zsh loads them according to its login and interactive startup rules. To load `.zshrc` for a command launched with the Rex CLI, use `rex run --interactive -- <command>`. [Zsh startup files](https://zsh.sourceforge.io/Doc/Release/Files.html) · [Rex CLI](https://www.superlogical.com/rex/docs/reference/cli)
 
-Run `brew install <formula>` as `rexuser`. The first start seeds Homebrew at `/home/linuxbrew/.linuxbrew`. Later starts reuse the existing installation, including formulae and taps. Keep the Brew mount attached when replacing the container and include it in appdata backups. Use `brew update` and `brew upgrade` to manage that installation. [Homebrew on Linux](https://docs.brew.sh/Homebrew-on-Linux)
+Run `brew install <formula>` as `rexuser`. The first start seeds Homebrew at `/home/linuxbrew/.linuxbrew`. Later starts reuse the existing installation, including formulae, casks, and taps. Keep the Brew mount attached when replacing the container and include it in appdata backups. Use `brew update` and `brew upgrade` to manage that installation. [Homebrew on Linux](https://docs.brew.sh/Homebrew-on-Linux)
 
 Use `sudo apt-get update` and `sudo apt-get install <package>` for Debian packages. Packages installed this way live in the container’s writable layer and are lost when it is recreated. Add Debian packages you need in every replacement to the Dockerfile.
 
@@ -247,6 +252,8 @@ For a tool shared across users inside the running container, use `sudo env GOBIN
 ## Update and roll back
 
 Stop the container and back up its appdata before changing versions. Save the old image archive outside Docker’s image storage. For the first upgrade to the Homebrew image, create the `brew` appdata directory, add its mapping to `/home/linuxbrew`, and remove the old `no-new-privileges=true` option if present. Load the new tag and apply it through **Docker → Edit**. A rollback uses the old tag, deployment settings, and corresponding appdata backup. A restart ends running shell processes. For changes to stop timing, verify a WebGUI stop with an active Rex session since Unraid applies its own Docker stop timeout. [Unraid shutdown timeouts](https://docs.unraid.net/unraid-os/troubleshooting/common-issues/unclean-shutdowns/#configuring-shutdown-timeouts)
+
+When upgrading from an image that bundled Codex, keep both the Brew and home mappings. The first boot on the new image reuses any executable Codex in the Brew prefix or attempts the cask install if the path is vacant. The home mapping carries over your Codex login and settings.
 
 ### Prepare a new Rex server release
 
@@ -314,6 +321,11 @@ rex -S /run/rex/server.sock --autostart=false server status
 After successful enrollment, remove the spent key and both key options.
 Rex reuses its identity from its persistent home while Tailscale is enabled.
 Connect as the enrolling account using the device's HTTPS tailnet address.
+The supervisor retries transient startup failures and restarts a listener
+that has stopped. Retries back off from two seconds to one minute. A browser
+sign-in stays pending until you complete it. If Rex reports invalid or expired
+credentials, retries stop. Correct the key configuration and restart the
+container, or re-enroll the device through browser sign-in.
 Set `REX_TAILSCALE_ENABLED=0` to stop the embedded listener while retaining
 its device state.
 
@@ -326,6 +338,10 @@ SSH for an IDE, see [Enable direct SSH for remote IDEs](#enable-direct-ssh-for-r
 The dashboard has its own local account and works whether embedded Tailscale
 is enabled or disabled. Leave the dashboard disabled for installations that
 do not need a WebUI.
+
+Sign in to see Tailscale startup failures under **Diagnostics**. If the
+container or dashboard fails before it can serve status, open the container
+log in Unraid or run `docker logs rex` on the Docker host.
 
 1. Prepare a persistent directory on the Docker host.
 

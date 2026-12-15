@@ -9,8 +9,9 @@ import os
 from pathlib import Path
 import sqlite3
 import ssl
+import subprocess
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Event, Thread
 import time
 from types import SimpleNamespace
 import unittest
@@ -201,6 +202,32 @@ class DashboardTests(unittest.TestCase):
         self.assertIn("https://probe.example.ts.net", document)
         self.assertNotIn("synthetic_secret", document)
 
+    def test_tailscale_startup_failure_appears_after_sign_in(self):
+        browser = self.start()
+        snapshot = {
+            "observed_at": time.time(),
+            "rex_state": "ready",
+            "tailscale_state": "disabled",
+            "events": ["tailscale_enable_timeout"],
+        }
+        self.snapshot.write_text(json.dumps(snapshot))
+        self.assertLess(self.setup(browser)[0], HTTPStatus.BAD_REQUEST)
+        owner = Browser(browser.port, self.client_context)
+        denied = owner.request("GET", "/")
+        self.assert_redirect(denied, "/login")
+        self.assertNotIn("enable request timed out", denied[2])
+        self.assertLess(self.login(owner)[0], HTTPStatus.BAD_REQUEST)
+        status, _, document = owner.request("GET", "/")
+        self.assertEqual(status, HTTPStatus.OK)
+        self.assertIn("<dt>Tailscale</dt><dd>Failed</dd>", document)
+        self.assertIn("The Tailscale enable request timed out.", document)
+        snapshot["events"].append("tailscale_retrying")
+        self.snapshot.write_text(json.dumps(snapshot))
+        status, _, document = owner.request("GET", "/")
+        self.assertEqual(status, HTTPStatus.OK)
+        self.assertIn("<dt>Tailscale</dt><dd>Retrying</dd>", document)
+        self.assertIn("The Tailscale enable request timed out.", document)
+
     def test_session_expires_after_eight_hours(self):
         browser = self.start()
         self.assertLess(self.setup(browser)[0], HTTPStatus.BAD_REQUEST)
@@ -270,11 +297,11 @@ class DashboardTests(unittest.TestCase):
 
 
 class DashboardCollectorTests(unittest.TestCase):
-    def snapshot(self, status):
+    def snapshot(self, status, events=()):
         account = SimpleNamespace(pw_uid=1000, pw_gid=100)
         response = SimpleNamespace(stdout=json.dumps({"rex_version": "test", "tailscale": status}))
         with patch.object(supervise.subprocess, "run", return_value=response) as run:
-            snapshot = supervise.dashboard_snapshot(account, {}, [])
+            snapshot = supervise.dashboard_snapshot(account, {}, events)
         self.assertEqual(run.call_args.kwargs["timeout"], 2)
         self.assertEqual(run.call_args.kwargs["user"], 1000)
         return snapshot
@@ -301,6 +328,105 @@ class DashboardCollectorTests(unittest.TestCase):
         ):
             with self.subTest(status=status):
                 self.assertNotIn("tailnet_url", self.snapshot(status))
+
+    def test_running_snapshot_drops_previous_retry_diagnostics(self):
+        snapshot = self.snapshot({"state": "running"}, ["tailscale_enable_timeout", "tailscale_retrying"])
+        self.assertEqual(snapshot["events"], [])
+
+
+class TailscaleReconnectTests(unittest.TestCase):
+    def status(self, state, **fields):
+        return subprocess.CompletedProcess([], 0, stdout=json.dumps({"tailscale": {"state": state, **fields}}))
+
+    def monitor(self, responses, *, stop_after=None, settings=None):
+        account = SimpleNamespace(pw_uid=1000, pw_gid=100)
+        events, waits = [], []
+        stopping = Event()
+
+        def wait(seconds):
+            waits.append((seconds, events.copy()))
+            if len(waits) == stop_after:
+                stopping.set()
+            return stopping.is_set()
+
+        environment = {"REX_TAILSCALE_ENABLED": "1", **(settings or {})}
+        with (
+            patch.dict(os.environ, environment, clear=True),
+            patch.object(stopping, "wait", side_effect=wait),
+            patch.object(supervise.subprocess, "run", side_effect=responses) as run,
+            patch.object(supervise.sys, "stderr") as stderr,
+        ):
+            supervise.enable_tailscale(account, {}, stopping, events)
+        self.assertNotIn("synthetic_secret", str(stderr.write.call_args_list))
+        commands = [call.args[0][7:] for call in run.call_args_list]
+        return events, waits, commands
+
+    def test_transient_failures_back_off_and_a_later_disconnect_retries(self):
+        disabled, running = self.status("disabled"), self.status("running")
+        timeout = subprocess.TimeoutExpired("rex", 3)
+        failed = subprocess.CompletedProcess([], 1, stderr=b"synthetic_secret: context deadline exceeded")
+        enable = subprocess.CompletedProcess([], 0)
+        events, waits, commands = self.monitor([
+            disabled, timeout, *([disabled, failed] * 6), disabled, enable, running, disabled, enable, running,
+        ], stop_after=11)
+        self.assertEqual([delay for delay, _ in waits], [2, 4, 8, 16, 32, 60, 60, 60, 15, 2, 15])
+        self.assertEqual(waits[0][1], ["tailscale_enable_timeout", "tailscale_retrying"])
+        self.assertEqual(waits[8][1], [])
+        self.assertEqual(commands.count(("tailscale", "on", "--hostname", "rex")), 9)
+        self.assertEqual(events, [])
+
+    def test_rex_readiness_and_browser_enrollment_are_waited_out(self):
+        events, waits, commands = self.monitor([
+            subprocess.CompletedProcess([], 1), self.status("disabled"), subprocess.CompletedProcess([], 0),
+            self.status("starting"), self.status("needs_login"),
+            self.status("needs_login", auth_url="https://example.invalid/synthetic_secret"), self.status("running"),
+        ], stop_after=6)
+        self.assertEqual(waits[0][1], ["tailscale_status_failed", "tailscale_retrying"])
+        self.assertEqual(waits[4][1], ["tailscale_pending"])
+        self.assertEqual(commands.count(("tailscale", "on", "--hostname", "rex")), 1)
+        self.assertEqual(events, [])
+
+    def test_stops_on_reported_credential_and_tailnet_configuration_errors(self):
+        for message, expected in (
+            ("tsnet.Up: backend: invalid key: unable to validate API key", "tailscale_credentials"),
+            ("node key has expired", "tailscale_credentials"),
+            ("auth key has already been used", "tailscale_credentials"),
+            ("HTTPS certificates are off", "tailscale_dns_settings"),
+        ):
+            with self.subTest(message=message):
+                events, waits, commands = self.monitor([
+                    self.status("disabled"), subprocess.CompletedProcess([], 0),
+                    self.status("disabled", error=f"{message}: synthetic_secret"),
+                ])
+                self.assertEqual(events, [expected])
+                self.assertEqual(commands.count(("tailscale", "on", "--hostname", "rex")), 1)
+                self.assertEqual(len(waits), 1)
+
+    def test_invalid_key_path_stops_before_issuing_commands(self):
+        events, waits, commands = self.monitor([], settings={"REX_TAILSCALE_AUTH_KEY_FILE": "/invalid"})
+        self.assertEqual(events, ["tailscale_invalid_key_path"])
+        self.assertEqual(waits, [])
+        self.assertEqual(commands, [])
+
+    def test_reconnect_does_not_reuse_the_one_time_key_after_enrollment(self):
+        disabled, running = self.status("disabled"), self.status("running")
+        enable = subprocess.CompletedProcess([], 0)
+        with TemporaryDirectory() as directory:
+            key = Path(directory) / "tailscale.key"
+            key.write_text("synthetic_secret")
+            key.chmod(0o400)
+            metadata = SimpleNamespace(st_uid=0, st_mode=key.stat().st_mode, st_size=key.stat().st_size)
+            with (
+                patch.object(supervise, "TAILSCALE_KEY", key),
+                patch.object(supervise.os, "fstat", return_value=metadata),
+                patch.object(supervise.os, "fstatvfs", return_value=SimpleNamespace(f_flag=os.ST_RDONLY)),
+            ):
+                events, _, commands = self.monitor([disabled, enable, running, disabled, enable, running], stop_after=4,
+                                                    settings={"REX_TAILSCALE_AUTH_KEY_FILE": str(key)})
+        first, second = [command for command in commands if command[:2] == ("tailscale", "on")]
+        self.assertEqual(first[-2:], ("--auth-key-file", "-"))
+        self.assertNotIn("--auth-key-file", second)
+        self.assertEqual(events, [])
 
 
 class DashboardRateLimitTests(unittest.TestCase):
