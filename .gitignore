@@ -1,3 +1,6 @@
 /dist/
 
 /smoke-results/
+
+/release.json
+__pycache__/

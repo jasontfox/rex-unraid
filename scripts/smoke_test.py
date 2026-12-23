@@ -1,30 +1,24 @@
 """Docker and Rex smoke tests for a disposable Linux CI runner."""
 
 import argparse
-import hashlib
-import io
 import json
 import os
 from pathlib import Path
-import re
 import shlex
 import subprocess
-import tarfile
 import tempfile
 import time
-import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
 
 
 ROOT = Path(__file__).resolve().parents[1]
 REPORT = ROOT / "smoke-results"
-DIAGNOSTICS = REPORT / "diagnostics"
 
 
 def run(*args, timeout=30, log=None):
     if log is not None:
-        with (DIAGNOSTICS / log).open("ab") as output:
+        with log.open("ab") as output:
             return subprocess.run(args, stdout=output, stderr=subprocess.STDOUT,
                                   timeout=timeout, check=True)
     return subprocess.check_output(args, text=True, timeout=timeout).strip()
@@ -41,20 +35,24 @@ def wait_for(check, description, seconds=30):
 
 
 class Smoke:
-    def __init__(self, temp, image, labels):
+    def __init__(self, temp, image, labels, *, dockerfile=ROOT / "Dockerfile",
+                 diagnostics=REPORT / "diagnostics"):
         self.temp = temp
         self.home = temp / "home"
         self.name = "rex-smoke-" + uuid.uuid4().hex[:12]
         self.image = image or f"{self.name}:smoke"
         self.labels = labels
+        self.dockerfile = dockerfile
+        self.diagnostics = diagnostics
         self.started = False
         self.ssh_config = None
 
     def build(self, timeout=600):
         labels = [arg for label in self.labels for arg in ("--label", label)]
-        print(f"  Build output: {DIAGNOSTICS / 'build.log'} (timeout: {timeout}s)", flush=True)
-        run("docker", "build", "--platform", "linux/amd64", "-t", self.image, *labels, ".",
-            timeout=timeout, log="build.log")
+        print(f"  Build output: {self.diagnostics / 'build.log'} (timeout: {timeout}s)", flush=True)
+        run("docker", "build", "--platform", "linux/amd64", "-f", str(self.dockerfile),
+            "-t", self.image, *labels, str(ROOT),
+            timeout=timeout, log=self.diagnostics / "build.log")
         self.image_id = run("docker", "image", "inspect", "--format", "{{.Id}}", self.image)
 
     def start(self, extra_args=()):
@@ -80,7 +78,7 @@ class Smoke:
         self.started = True
         run("docker", "run", "-d", "--name", self.name, "--publish", "127.0.0.1::22",
             "--security-opt", f"seccomp={ROOT / 'container/codex-seccomp.json'}",
-            *caps, *binds, *extra_args, self.image_id, log="container-start.log")
+            *caps, *binds, *extra_args, self.image_id, log=self.diagnostics / "container-start.log")
 
         def healthy():
             state = json.loads(run("docker", "inspect", "--format", "{{json .State}}", self.name))
@@ -91,19 +89,8 @@ class Smoke:
         wait_for(healthy, "Docker health", 100)
 
     def connect(self):
-        dockerfile = (ROOT / "Dockerfile").read_text()
-        digest, url = re.search(
-            r"ADD --checksum=sha256:([a-f0-9]+)\s+\\\s+(https://[^ ]+) /rex.tar.gz",
-            dockerfile,
-        ).groups()
-        with urllib.request.urlopen(url, timeout=20) as response:
-            archive = response.read()
-        if hashlib.sha256(archive).hexdigest() != digest:
-            raise RuntimeError("Rex archive checksum mismatch")
         self.rex = self.temp / "rex"
-        with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as bundle:
-            member = next(item for item in bundle if item.isfile() and Path(item.name).name == "rex")
-            self.rex.write_bytes(bundle.extractfile(member).read())
+        run("docker", "cp", f"{self.name}:/usr/local/bin/rex", str(self.rex))
         self.rex.chmod(0o700)
         port = run("docker", "port", self.name, "22/tcp").rsplit(":", 1)[1]
         host_key = run("sudo", "ssh-keygen", "-y", "-f", str(self.temp / "ssh/ssh_host_ed25519_key"))
@@ -121,7 +108,7 @@ class Smoke:
         self.session = json.loads(run(*self.remote, "new", "smoke", "--json"))["session_id"]
         run(*self.remote, "run", "-s", self.session, "--wait", "--shell=none", "--",
             "/bin/sh", "-c", 'id -u > "$HOME/smoke-uid"; id -un >> "$HOME/smoke-uid"',
-            log="rex-ssh.log")
+            log=self.diagnostics / "rex-ssh.log")
         identity = run("sudo", "cat", str(self.home / "smoke-uid"))
         if identity.splitlines() != ["1000", "rexuser"]:
             raise RuntimeError(f"Unexpected Rex identity: {identity}")
@@ -137,7 +124,7 @@ class Smoke:
             'test "$(command -v gofmt)" = /usr/local/bin/gofmt && '
             'test "$(go env GOPATH)" = "$HOME/go" && '
             '[[ ":$PATH:" == *":$HOME/go/bin:"* ]] && go version',
-            log="rex-ssh.log")
+            log=self.diagnostics / "rex-ssh.log")
         codex_check = r'''
 exec > "$HOME/smoke-codex.log" 2>&1
 prefix=/home/linuxbrew/.linuxbrew
@@ -156,9 +143,9 @@ codex sandbox -- /bin/true
         try:
             run(*self.remote, "run", "-s", self.session, "--wait", "--shell=none", "--",
                 "/usr/bin/timeout", "310s", "/bin/zsh", "-ec", codex_check,
-                timeout=325, log="rex-ssh.log")
+                timeout=325, log=self.diagnostics / "rex-ssh.log")
         finally:
-            with (DIAGNOSTICS / "rex-ssh.log").open("ab") as output:
+            with (self.diagnostics / "rex-ssh.log").open("ab") as output:
                 try:
                     subprocess.run(
                         ("docker", "exec", "--user", "1000:100", self.name,
@@ -168,21 +155,27 @@ codex sandbox -- /bin/true
                 except (OSError, subprocess.TimeoutExpired) as error:
                     output.write(f"Could not collect Codex smoke output: {error}\n".encode())
 
-    def cleanup(self):
+    def cleanup(self, collect_logs=True):
         if self.ssh_config is not None:
             self.ssh_config.unlink(missing_ok=True)
         if self.started:
-            for args, log in [(("inspect", self.name), "container-inspect.json"),
-                              (("logs", self.name), "container.log"),
-                              (("rm", "-f", self.name), "cleanup.log")]:
-                subprocess.run(("docker", *args), stdout=(DIAGNOSTICS / log).open("wb"),
-                               stderr=subprocess.STDOUT, timeout=30, check=False)
+            commands = []
+            if collect_logs:
+                commands.extend([(("inspect", self.name), "container-inspect.json"),
+                                 (("logs", self.name), "container.log")])
+            commands.append((("rm", "-f", self.name), "cleanup.log"))
+            for args, log in commands:
+                with (self.diagnostics / log).open("wb") as output:
+                    subprocess.run(("docker", *args), stdout=output, stderr=subprocess.STDOUT,
+                                   timeout=30, check=False)
         subprocess.run(("sudo", "chown", "-R", str(os.getuid()), str(self.temp)),
                        timeout=30, check=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dockerfile", type=Path, default=ROOT / "Dockerfile")
+    parser.add_argument("--report-dir", type=Path, default=REPORT)
     parser.add_argument("--image")
     parser.add_argument("--label", action="append", default=[])
     parser.add_argument("--apparmor-profile", help="Use this AppArmor profile for the disposable smoke container")
@@ -192,13 +185,17 @@ def main():
     if args.build_timeout < 1:
         parser.error("--build-timeout must be positive")
     security_options = ("--security-opt", f"apparmor={args.apparmor_profile}") if args.apparmor_profile else ()
-    DIAGNOSTICS.mkdir(parents=True, exist_ok=True)
+    report = args.report_dir
+    diagnostics = report / "diagnostics"
+    diagnostics.mkdir(parents=True, exist_ok=True)
+    (report / "image-id").unlink(missing_ok=True)
     suite = ET.Element("testsuite", name="container-smoke")
     failed = None
     with tempfile.TemporaryDirectory(prefix="rex-smoke-") as folder:
         # The container uses UID 1000, which need not match the GitHub runner UID.
         Path(folder).chmod(0o755)
-        smoke = Smoke(Path(folder), args.image, args.label)
+        smoke = Smoke(Path(folder), args.image, args.label, dockerfile=args.dockerfile,
+                      diagnostics=diagnostics)
         try:
             for name, description, check in (
                 ("docker_build", "Build the Docker image", lambda: smoke.build(args.build_timeout)),
@@ -224,12 +221,12 @@ def main():
                 suite.set("tests", str(len(suite)))
                 suite.set("failures", str(len(suite.findall("testcase/failure"))))
                 suite.set("skipped", str(len(suite.findall("testcase/skipped"))))
-                ET.ElementTree(suite).write(REPORT / "junit.xml", encoding="utf-8", xml_declaration=True)
+                ET.ElementTree(suite).write(report / "junit.xml", encoding="utf-8", xml_declaration=True)
         finally:
             smoke.cleanup()
     if failed is None:
-        (REPORT / "image-id").write_text(smoke.image_id + "\n")
-    print(f"Report: {REPORT / 'junit.xml'}", flush=True)
+        (report / "image-id").write_text(smoke.image_id + "\n")
+    print(f"Report: {report / 'junit.xml'}", flush=True)
     return int(failed is not None)
 
 

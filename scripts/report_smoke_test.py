@@ -10,6 +10,7 @@ import sys
 import xml.etree.ElementTree as ET
 
 
+CHANNELS = ("stable", "preview")
 CASES = ("docker_build", "container_start", "rex_ssh")
 LOGS = {"docker_build": "build.log", "container_start": "container.log",
         "rex_ssh": "rex-ssh.log"}
@@ -80,15 +81,31 @@ def render(root, run):
         if run["event"] == "workflow_dispatch" and tested != run["head_sha"]:
             raise ValueError("manual checkout does not match its dispatched revision")
         body.append(f"Tested checkout: `{tested}`")
-        xml = bounded(root / "junit.xml", 64 * 1024).decode("utf-8")
-        if "<!DOCTYPE" in xml or "<!ENTITY" in xml:
-            raise ValueError("XML declarations are forbidden")
-        suite = ET.fromstring(xml)
-        cases = suite.findall("testcase")
-        if suite.tag != "testsuite" or sorted(case.get("name", "") for case in cases) != sorted(CASES):
-            raise ValueError("unexpected JUnit test cases")
+    except (OSError, ValueError):
+        return "\n\n".join(body + ["Tested checkout evidence is unavailable or invalid."])
+
+    for channel in CHANNELS:
+        body.extend(render_channel(root / channel, channel))
+    return "\n\n".join(body)
+
+
+def read_cases(root):
+    xml = bounded(root / "junit.xml", 64 * 1024).decode("utf-8")
+    if "<!DOCTYPE" in xml or "<!ENTITY" in xml:
+        raise ValueError("XML declarations are forbidden")
+    suite = ET.fromstring(xml)
+    cases = suite.findall("testcase")
+    if suite.tag != "testsuite" or sorted(case.get("name", "") for case in cases) != sorted(CASES):
+        raise ValueError("unexpected JUnit test cases")
+    return suite, cases
+
+
+def render_channel(root, channel):
+    heading = f"#### {channel.capitalize()}"
+    try:
+        _, cases = read_cases(root)
     except (OSError, ValueError, ET.ParseError):
-        return "\n\n".join(body + ["JUnit evidence is unavailable or invalid."])
+        return [heading, "JUnit evidence is unavailable or invalid."]
 
     rows = ["| Case | Result |", "| --- | --- |"]
     diagnostics = []
@@ -103,12 +120,12 @@ def render(root, run):
                 excerpt = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", excerpt)
                 diagnostics.append(f"<details><summary>{name} diagnostics</summary>\n\n"
                                    f"<pre>{html.escape(excerpt)}</pre>\n</details>")
-            except OSError:
+            except (OSError, ValueError):
                 pass
         elif case.find("skipped") is not None:
             outcome = "blocked"
         rows.append(f"| `{name}` | {outcome} |")
-    return "\n\n".join(body + ["\n".join(rows)] + diagnostics)
+    return [heading, "\n".join(rows), *diagnostics]
 
 
 def publish(number, run, root):

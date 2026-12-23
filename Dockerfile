@@ -2,8 +2,8 @@
 ARG REX_UNRAID_BASE=ghcr.io/jasontfox/rex-unraid-base@sha256:78e6bcfe4ca0cc296919e6c47b2f399d2585065976cc70d69fa377e13f1a968d
 
 FROM scratch AS releases
-ADD --checksum=sha256:2f0df0504777c9e14cfe162db5d109efdc44a73937c9f8fe2e496325032c7738 \
-    https://blob.superlogical.com/download/rex/preview/793ef503a51d9c7567b5f41e69a3100e69779572/rex-linux-amd64.tar.gz /rex.tar.gz
+ADD --checksum=sha256:5edbd023e837b88cc376b547ac0c8408091930ba61cb941e5b429da1e22a19ac \
+    https://blob.superlogical.com/download/rex/stable/fd6318a2a8b1aeb29f554dc25d55aaaa8febbdb0/rex-linux-amd64.tar.gz /rex.tar.gz
 ADD --checksum=sha256:7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840 \
     https://go.dev/dl/go1.27.4.linux-amd64.tar.gz /go.tar.gz
 
@@ -45,10 +45,13 @@ RUN --mount=type=bind,from=releases,source=/rex.tar.gz,target=/tmp/rex.tar.gz \
     staging="$(mktemp -d)"; \
     tar -xzf /tmp/rex.tar.gz -C "$staging"; \
     install -m 0755 "$staging/rex" /usr/local/bin/rex; \
+    for helper in rex-net-pair rex-net-tailscale; do \
+        if [ -f "$staging/$helper" ]; then install -m 0755 "$staging/$helper" /usr/local/bin/; fi; \
+    done; \
     rex version > "$staging/version"; \
     read -r product version rest < "$staging/version"; \
     test "$product" = rex; \
-    test "$version" = 0.1.0-preview.26; \
+    test "$version" = 1.0.1; \
     rex terminfo show > "$staging/xterm-rex"; \
     tic -x -o /etc/terminfo "$staging/xterm-rex"; \
     rm -rf "$staging"

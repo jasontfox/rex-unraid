@@ -41,7 +41,7 @@ DOCKERFILE = (
 ).encode()
 
 
-def fixture_archive(machine=62, duplicate=False):
+def fixture_archive(machine=62, duplicate=False, helper=None):
     header = bytearray(64)
     header[:7] = b"\x7fELF\x02\x01\x01"
     struct.pack_into("<HHI", header, 16, 2, machine, 1)
@@ -52,6 +52,9 @@ def fixture_archive(machine=62, duplicate=False):
         member.size = len(header)
         archive.addfile(member, io.BytesIO(header))
         if duplicate:
+            archive.addfile(member, io.BytesIO(header))
+        if helper:
+            member.name = helper
             archive.addfile(member, io.BytesIO(header))
     return output.getvalue()
 
@@ -140,6 +143,11 @@ class PrepareTests(unittest.TestCase):
             with self.subTest(message=message):
                 self.data = data
                 self.assert_rejected(message, digest=hashlib.sha256(data).hexdigest())
+
+    def test_known_helper_is_allowed_and_unknown_members_are_rejected(self):
+        update.validate_archive(io.BytesIO(fixture_archive(helper="rex-net-pair")))
+        self.data = fixture_archive(helper="../rex-net-pair")
+        self.assert_rejected("known optional helpers", digest=hashlib.sha256(self.data).hexdigest())
 
     def test_invalid_tarball_leaves_pin_unchanged(self):
         self.data = b"not a tarball"
@@ -289,6 +297,16 @@ class PrepareTests(unittest.TestCase):
 
 
 class RedirectTests(unittest.TestCase):
+    def test_official_cdn_redirect_preserves_channel_and_commit(self):
+        redirect = update.ReleaseRedirect(NEW_URL)
+        target = NEW_URL.replace("blob.superlogical.com/download", "dl.superlogical.com/releases")
+        origin = Request(NEW_URL)
+        self.assertEqual(redirect.redirect_request(origin, None, 307, "", {}, target).full_url, target)
+        for invalid in (target.replace("/preview/", "/stable/"), target + "?token=unexpected"):
+            with self.assertRaisesRegex(ValueError, "Unexpected redirect"):
+                redirect.redirect_request(origin, None, 307, "", {}, invalid)
+
+
     def test_only_one_matching_storage_redirect_is_allowed(self):
         redirect = update.ReleaseRedirect(NEW_URL)
         origin = Request(NEW_URL)

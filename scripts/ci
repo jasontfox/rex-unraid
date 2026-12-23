@@ -14,7 +14,7 @@ from uuid import uuid4
 import xml.etree.ElementTree as ET
 
 sys.dont_write_bytecode = True
-from report_smoke_test import CASES, LOGS, bounded
+from report_smoke_test import CHANNELS, LOGS, bounded, read_cases
 
 
 WORKFLOW = "container-image.yml"
@@ -154,13 +154,20 @@ def watch_attempt(repo, run_id, branch, sha, attempt):
 def report(directory, sha):
     if bounded(directory / "smoke-sha", 80).decode().strip() != sha:
         raise CIError("The smoke artifact names a different commit.")
-    xml = bounded(directory / "junit.xml", 64 * 1024).decode()
-    if "<!DOCTYPE" in xml or "<!ENTITY" in xml:
-        raise CIError("The smoke report contains a forbidden XML declaration.")
-    suite = ET.fromstring(xml)
-    cases = suite.findall("testcase")
-    if suite.tag != "testsuite" or sorted(case.get("name", "") for case in cases) != sorted(CASES):
-        raise CIError("The smoke report has unexpected test cases.")
+    passed = True
+    for channel in CHANNELS:
+        status("CHANNEL", channel)
+        try:
+            if not report_channel(directory / channel):
+                passed = False
+        except (CIError, OSError, ValueError, ET.ParseError) as error:
+            status("ERROR", f"{channel}: {error}", "31")
+            passed = False
+    return passed
+
+
+def report_channel(directory):
+    suite, cases = read_cases(directory)
     totals = {
         "tests": len(cases),
         "failures": len(suite.findall("testcase/failure")),
@@ -184,6 +191,11 @@ def report(directory, sha):
             passed = False
         else:
             status("PASSED", name, "32")
+    if passed:
+        image_id = bounded(directory / "image-id", 80).decode().strip()
+        if not re.fullmatch(r"sha256:[a-f0-9]{64}", image_id):
+            raise CIError("The smoke report has an invalid tested image ID.")
+        status("IMAGE", image_id, "32")
     return passed
 
 
