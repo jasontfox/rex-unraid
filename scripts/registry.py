@@ -9,10 +9,9 @@ import re
 import subprocess
 import sys
 
-from build_images import read_manifest
+from build_images import ALIASES, read_manifest
 
 
-ALIASES = {"stable": ("latest", "stable"), "preview": ("latest-preview", "preview")}
 BASELINE = "sha256:369994c9c8c39feced210a7ec64b5b57242e2e8aa10e3556982579b2abdb78d5"
 REVISION = "org.opencontainers.image.revision"
 CONTAINER_VERSION = "org.opencontainers.image.version"
@@ -93,7 +92,7 @@ def image_info(reference):
     return record["Id"], record["Config"]["Labels"] or {}
 
 
-def pair_state(registry, *, bootstrap_tags=None):
+def pair_state(registry, *, bootstrap_tags=None, expected_revision=None):
     previous = {tag: registry.digest(tag) for tags in ALIASES.values() for tag in tags}
     if bootstrap_tags is not None and previous["latest"] == BASELINE:
         for channel, tags in ALIASES.items():
@@ -123,6 +122,8 @@ def pair_state(registry, *, bootstrap_tags=None):
         published[channel] = {"version": rex_version, "sha256": checksum}
     if len(identities) != 1:
         raise ValueError("Moving aliases refer to different builds")
+    if expected_revision and next(iter(identities))[0] != expected_revision:
+        raise ValueError("Moving tags do not yet contain the merged main revision")
     return previous, published
 
 
@@ -229,7 +230,8 @@ def publish(registry, version, releases, directory=Path("release")):
         images[channel] = (tag, expected_id)
 
     bootstrap_tags = {channel: tag for channel, (tag, _) in images.items()} if event == "push" else None
-    previous, published = pair_state(registry, bootstrap_tags=bootstrap_tags)
+    previous, published = pair_state(registry, bootstrap_tags=bootstrap_tags,
+                                     expected_revision=revision if event == "schedule" else None)
     changed = needs_build(published, tested) if published else True
 
     if event == "schedule":
@@ -279,11 +281,14 @@ def main():
         if args.command == "publish":
             publish(registry, args.version, releases)
         else:
-            if os.getenv("GITHUB_EVENT_NAME") == "schedule":
-                require_merged_release(registry, args.version, os.environ["GITHUB_SHA"])
-            _, current = pair_state(registry)
+            revision = os.environ["GITHUB_SHA"] if os.getenv("GITHUB_REF") == "refs/heads/main" else None
+            if revision:
+                require_merged_release(registry, args.version, revision)
+            _, current = pair_state(registry, expected_revision=revision)
+            for channel, pin in releases.items():
+                evidence(f"{channel.capitalize()} published {current[channel]['version']}, upstream {pin['version']}")
             result = f"build={str(needs_build(current, releases)).lower()}"
-            print(result)
+            evidence(result)
             if output := os.getenv("GITHUB_OUTPUT"):
                 with Path(output).open("a") as stream:
                     stream.write(f"{result}\n")

@@ -109,5 +109,55 @@ class RegistryTests(unittest.TestCase):
             docker.assert_not_called()
 
 
+    def test_merge_then_preview_only_update_releases_both_without_moving_merge_tags(self):
+        import os
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        repo = registry.Registry("example.com/rex")
+        tags = {"latest": registry.BASELINE}
+        metadata = {}
+        repo.digest = tags.get
+        repo.labels = metadata.get
+        repo.promote = tags.__setitem__
+
+        def push(tag, image_id):
+            tags[tag] = image_id
+            return image_id
+
+        repo.push = push
+        release = self.releases
+        revision = "c" * 40
+        with TemporaryDirectory() as tmp, patch.object(registry, "require_current_main"), \
+                patch.object(registry, "read_manifest", return_value=release), \
+                patch.object(registry, "image_info") as inspect, patch.object(registry, "evidence"):
+            directory = Path(tmp)
+            for event, build, chars in [("push", "123.1", "ab"), ("schedule", "124.1", "de")]:
+                if event == "schedule":
+                    release["preview"]["version"] = "1.1.0-preview.10"
+                (directory / "build-id").write_text(build)
+                images = {}
+                for channel, char in zip(("stable", "preview"), chars):
+                    image_id = "sha256:" + char * 64
+                    (directory / f"{channel}.id").write_text(image_id)
+                    metadata[image_id] = {
+                        registry.CHANNEL: channel, registry.BUILD: build,
+                        registry.REVISION: revision, registry.CONTAINER_VERSION: "0.2.8",
+                        registry.REX_VERSION: release[channel]["version"],
+                        registry.CHECKSUM: release[channel]["sha256"],
+                    }
+                    images[f"example.com/rex:0.2.8-{channel}-{build}"] = image_id, metadata[image_id]
+                inspect.side_effect = images.__getitem__
+                with patch.dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_SHA=revision):
+                    registry.publish(repo, "0.2.8", release, directory)
+                for channel, aliases in registry.ALIASES.items():
+                    for alias in aliases:
+                        self.assertEqual(tags[alias], tags[f"0.2.8-{channel}-{build}"])
+                self.assertEqual(tags["0.2.8"], STABLE_DIGEST)
+                self.assertEqual(tags["0.2.8-stable"], STABLE_DIGEST)
+                self.assertEqual(tags["0.2.8-preview"], PREVIEW_DIGEST)
+                self.assertFalse(registry.needs_build(registry.pair_state(repo)[1], release))
+
+
 if __name__ == "__main__":
     unittest.main()
