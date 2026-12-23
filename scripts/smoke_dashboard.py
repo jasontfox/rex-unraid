@@ -40,18 +40,22 @@ def verify_https(port, cert, deadline):
     raise RuntimeError("Dashboard trusted HTTPS did not become ready")
 
 
-def check(image):
+def check(image, report_dir=None, apparmor_profile=None):
     with tempfile.TemporaryDirectory(prefix="rex-dashboard-smoke-") as directory:
         folder = Path(directory)
         folder.chmod(0o755)
-        smoke_test.DIAGNOSTICS = folder
-        smoke = smoke_test.Smoke(folder, image, [])
+        diagnostics = report_dir / "diagnostics" if report_dir else folder / "diagnostics"
+        diagnostics.mkdir(parents=True, exist_ok=True)
+        smoke = smoke_test.Smoke(folder, image, [], diagnostics=diagnostics)
         smoke.image_id = image
         appdata = folder / "dashboard"
         try:
             smoke_test.run("sudo", "install", "-d", "-o", "1001", "-g", "1001",
                            "-m", "0700", str(appdata))
+            security_options = (("--security-opt", f"apparmor={apparmor_profile}")
+                                if apparmor_profile else ())
             smoke.start((
+                *security_options,
                 "--publish", "127.0.0.1::8443", "--env", "REX_DASHBOARD_ENABLED=1",
                 "--env", "REX_DASHBOARD_HOST=127.0.0.1",
                 "--mount", f"type=bind,src={appdata},dst=/var/lib/rex-dashboard",
@@ -70,19 +74,19 @@ def check(image):
                 raise RuntimeError("Dashboard HTTPS listener did not start")
             verify_https(port, cert, deadline)
         finally:
-            if smoke.started:
-                smoke_test.run("docker", "rm", "-f", smoke.name, log="cleanup.log")
-            smoke_test.run("sudo", "chown", "-R", str(folder.stat().st_uid), str(folder))
+            smoke.cleanup(collect_logs=False)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", required=True, help="Exact sha256 image ID from the core smoke suite")
+    parser.add_argument("--report-dir", type=Path)
+    parser.add_argument("--apparmor-profile")
     args = parser.parse_args()
     if not re.fullmatch(r"sha256:[a-f0-9]{64}", args.image):
         parser.error("--image must be a SHA-256 image ID")
     try:
-        check(args.image)
+        check(args.image, args.report_dir, args.apparmor_profile)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, http.client.HTTPException):
         print("FAIL  Dashboard HTTPS startup or unauthenticated setup access", flush=True)
         return 1
