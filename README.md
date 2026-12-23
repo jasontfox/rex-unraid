@@ -1,23 +1,27 @@
 # Rex on Unraid
 
-Run a personal Rex server and Codex CLI in a Debian 13 container on Unraid 7.4.1. The image targets `linux/amd64`. The Intel Core i3-10105 supports the SSE4.2 instructions required by Rex. The client connects over SSH on the trusted LAN. The image includes Rex `0.1.0-preview.26`, verified against its published release digest. `rexuser` uses zsh and has passwordless sudo inside the container. Homebrew starts at `7.0.16` on a persistent mount and installs Codex as a cask. [Rex requirements](https://www.superlogical.com/rex/docs/linux/installation#system-requirements) · [Intel CPU specifications](https://www.intel.com/content/www/us/en/products/sku/201894/intel-core-i310105-processor-6m-cache-up-to-4-40-ghz/specifications.html) · [Homebrew release](https://github.com/Homebrew/brew/releases/tag/7.0.16)
+Run a personal Rex server and Codex CLI in a Debian 13 container on Unraid 7.4.1. The image targets `linux/amd64`. The Intel Core i3-10105 supports the SSE4.2 instructions required by Rex. The client connects over SSH on the trusted LAN. Choose stable or preview Rex. Each build verifies the Linux archive against its published SHA-256 and checks the installed version. `rexuser` uses zsh and has passwordless sudo inside the container. Homebrew starts at `7.0.16` on a persistent mount and installs Codex as a cask. [Rex requirements](https://www.superlogical.com/rex/docs/linux/installation#system-requirements) · [Intel CPU specifications](https://www.intel.com/content/www/us/en/products/sku/201894/intel-core-i310105-processor-6m-cache-up-to-4-40-ghz/specifications.html) · [Homebrew release](https://github.com/Homebrew/brew/releases/tag/7.0.16)
 
 ## Build or load the image
 
 If you already have the local build archive from `dist/`, use it for the transfer below. A fresh checkout contains the build files and the seccomp profile. Build and export an image to generate the archive.
 
-Build from the repository on a Docker machine with BuildKit.
+From a full Git checkout with Docker BuildKit and Python 3, build both current releases locally. Use `--channel stable` or `--channel preview` to build just one.
 
 ```sh
-docker build --platform linux/amd64 -t rex-unraid:0.2.0 .
+python3 scripts/build_images.py build --channel both
+docker run --rm --entrypoint rex rex-unraid:latest version
+docker run --rm --entrypoint rex rex-unraid:latest-preview version
 ```
+
+The builder creates local aliases after the selected builds succeed. To repeat a specific pair, run `python3 scripts/build_images.py resolve --output dist-pins.json` and pass `--manifest dist-pins.json` to `build`. A saved `release.json` in the repository root is reused by default. A direct Dockerfile build uses the checked-in stable pin.
 
 For an off-host build, save a private archive and its checksum.
 
 ```sh
 mkdir -p dist
-archive=rex-unraid-0.2.0.tar.gz
-docker image save rex-unraid:0.2.0 |
+archive=rex-unraid-stable.tar.gz
+docker image save rex-unraid:stable |
   gzip -1 > "dist/$archive"
 (cd dist && sha256sum "$archive" > "$archive.sha256")
 ```
@@ -26,7 +30,7 @@ Copy the archive, its `.sha256` file, `container/codex-seccomp.json`, and `unrai
 
 ```sh
 cd /mnt/user/downloads/rex-install
-archive=rex-unraid-0.2.0.tar.gz
+archive=rex-unraid-stable.tar.gz
 sha256sum -c "$archive.sha256" && docker image load -i "$archive"
 ```
 
@@ -35,10 +39,10 @@ sha256sum -c "$archive.sha256" && docker image load -i "$archive"
 Open pull requests against `main` and wait for the full **Container image**
 workflow before merging so the same-repository PR report can post.
 The [Container image workflow](.github/workflows/container-image.yml)
-builds the amd64 image, starts a disposable container, and verifies Rex
+builds both amd64 images, starts disposable containers, and verifies each Rex release
 over SSH as `rexuser`, including the Homebrew Codex install and sandbox.
 It also runs dashboard unit tests and checks HTTPS
-startup against that same built image. The final **Report PR smoke tests**
+startup on each tested image. The final **Report PR smoke tests**
 job updates the comment on an open same-repository PR, including on test
 failure. Matching manual runs update the same comment.
 From a branch other than `main`, run the same hosted suite without local
@@ -54,10 +58,22 @@ newer signed in to GitHub.com with access to the repository. It checks the branc
 tests the committed SHA. Follow progress in the terminal and find JUnit
 and diagnostics under `dist/smoke-<run-id>-<attempt>-*/`.
 
-After a merge, the workflow runs the suite against the exact image it
-will publish. A failed suite blocks the SemVer push and the `:latest`
-update. GitHub must identify the tested commit as the result of a PR
-merged to `main`.
+### Choose a release channel
+
+**Migration from 0.2.7 and earlier** — `:latest` previously delivered preview. It now follows stable. To stay on preview, set the Unraid **Repository** field to `ghcr.io/jasontfox/rex-unraid:latest-preview` after that tag is verified. Until then, pin the current digest. The 0.2.7 rollback reference is `ghcr.io/jasontfox/rex-unraid@sha256:369994c9c8c39feced210a7ec64b5b57242e2e8aa10e3556982579b2abdb78d5`. Existing local tags and pinned images stay put. Back up stopped appdata before switching versions.
+
+| Channel | Moving tags | Example fixed tags from a merge |
+| --- | --- | --- |
+| Stable | `:latest`, `:stable` | `:0.2.8`, `:0.2.8-stable` |
+| Preview | `:latest-preview`, `:preview` | `:0.2.8-preview` |
+
+At 06:17 UTC each night, Actions compares both Linux amd64 releases with GHCR. If either advances, both images are built and tested. An unchanged pair skips the build. To check without publishing, select **Run workflow** on main and enable **Compare Linux releases with GHCR without building or publishing**. Other manual runs test both images without publishing.
+
+Each successful merge and nightly release gets two permanent tags of the form `<container-version>-<channel>-<run-id>.<attempt>`. The fixed merge tags stay on their original digests. Use a permanent tag or digest from the Actions summary to pin a particular nightly build.
+
+Only a verified merged PR on current main can supply code for publication. Both images must pass before either is promoted. A missing or inconsistent pair, a version downgrade or a changed checksum for an existing version stops automation. Check the workflow logs and compare the upstream metadata before retrying.
+
+If promotion fails, inspect the previous digest mappings in the run summary. The workflow attempts to restore previous moving tags. If interrupted, verify all four against the last successful pair and restore any mismatches by digest before resuming. For a first rollout, some tags may have no predecessor. Retry the failed publish job with its original tested artifact. Never overwrite a fixed tag with a different build. For a deployed rollback restore the matching stopped-appdata backup and image together.
 
 Configure `main` branch protection to require a pull request and the **Build image** check, including for administrators. Private repositories need a GitHub plan with branch protection. [GitHub branch protection](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches)
 
@@ -67,10 +83,8 @@ The workflow uses GitHub’s temporary Actions token to publish to `ghcr.io/jaso
 
 To use a published build, copy its image reference from the run summary, pull it in the Unraid terminal, and paste the same reference into the template’s **Repository** field. Use a GitHub personal access token **(classic)** with `read:packages` when Docker asks for the password. [GitHub Container Registry authentication](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-to-the-container-registry)
 
-Use `ghcr.io/jasontfox/rex-unraid:latest` in **Repository** to follow releases when Unraid checks for updates. CI updates this tag after publishing the SemVer image for the current tip of `main`. Use a full SemVer tag to pin a release or roll back.
-
 ```sh
-image='ghcr.io/jasontfox/rex-unraid:0.2.0'
+image='ghcr.io/jasontfox/rex-unraid:stable'
 docker login ghcr.io --username jasontfox
 docker pull "$image"
 ```
@@ -121,7 +135,7 @@ In **Docker → Add Container**, use the following settings. Use **Advanced View
 | Field | Value |
 | --- | --- |
 | Name | `rex` |
-| Repository | `rex-unraid:0.2.0` |
+| Repository | `rex-unraid:stable` |
 | Network Type | Bridge |
 | Privileged | Off |
 | Tailscale | Off |
@@ -148,7 +162,7 @@ docker run -d --name rex --network bridge --stop-timeout 25 \
   --mount type=bind,src=/mnt/user/appdata/rex/brew,dst=/home/linuxbrew \
   --mount type=bind,src=/mnt/user/appdata/rex/ssh,dst=/var/lib/rex-ssh \
   --mount type=bind,src=/mnt/user/appdata/rex/auth,dst=/run/rex-auth,readonly \
-  rex-unraid:0.2.0
+  rex-unraid:stable
 ```
 
 ## Enable the Codex command sandbox
@@ -257,22 +271,10 @@ When upgrading from an image that bundled Codex, keep both the Brew and home map
 
 ### Prepare a new Rex server release
 
-From the dev checkout on a POSIX host, such as the Rex container, use
-Superlogical's latest Linux amd64 preview:
+Nightly builds use the two feeds directly. To refresh the checked-in fallback for direct Docker builds, use the stable channel from a POSIX checkout.
 
 ```sh
-python3 scripts/prepare_rex_update.py --latest
-git diff -- Dockerfile
-```
-
-For a specific preview, set the version, archive URL, and SHA-256 explicitly.
-Set `rex_version`, `rex_archive_url`, and `rex_archive_sha256` to the
-preview version, official commit-addressed Linux amd64 archive URL,
-and bare SHA-256 digest verified from a trusted release source:
-
-```sh
-python3 scripts/prepare_rex_update.py \
-  --version "$rex_version" --url "$rex_archive_url" --sha256 "$rex_archive_sha256"
+python3 scripts/prepare_rex_update.py --latest --channel stable
 git diff -- Dockerfile
 ```
 

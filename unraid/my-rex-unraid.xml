@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <Container version="2">
   <Name>rex</Name>
-  <Repository>rex-unraid:0.2.0</Repository>
+  <Repository>rex-unraid:stable</Repository>
   <Network>bridge</Network>
   <Shell>sh</Shell>
   <WebUI></WebUI>
